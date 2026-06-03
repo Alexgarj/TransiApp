@@ -268,9 +268,17 @@ class _GenerarQRScreenState extends State<GenerarQRScreen> {
     }
 
     // Vista principal
-    return Scaffold(
+    return WillPopScope(
+      onWillPop: () async {
+        Navigator.of(context).pushReplacementNamed('/home');
+        return false;
+      },
+      child: Scaffold(
       backgroundColor: bg,
-      appBar: const NothingAppBar(title: 'PAGAR VIAJE'),
+      appBar: NothingAppBar(
+        title: 'PAGAR VIAJE',
+        onBack: () => Navigator.of(context).pushReplacementNamed('/home'),
+      ),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child: Column(crossAxisAlignment: CrossAxisAlignment.center, children: [
@@ -323,7 +331,8 @@ class _GenerarQRScreenState extends State<GenerarQRScreen> {
           const SizedBox(height: 40),
         ]),
       ),
-    );
+    ),  // Scaffold
+    );  // WillPopScope
   }
 
   // ── Card usuario ──

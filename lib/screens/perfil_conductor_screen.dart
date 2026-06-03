@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
@@ -45,7 +44,8 @@ class _PerfilConductorScreenState extends State<PerfilConductorScreen>
         vsync: this, duration: const Duration(milliseconds: 600));
     _fadeAnim = CurvedAnimation(parent: _fadeCtrl, curve: Curves.easeOut);
     themeNotifier.addListener(_rebuild);
-    _cargarDatos();
+    // Inicializar storage antes de cargar datos
+    _store.init().then((_) => _cargarDatos());
   }
 
   @override
@@ -60,18 +60,46 @@ class _PerfilConductorScreenState extends State<PerfilConductorScreen>
   Future<void> _cargarDatos() async {
     setState(() => _cargando = true);
     try {
+      // 1. Storage local primero
+      final local = _store.obtenerObjeto('conductor_data');
+      if (local != null && mounted) {
+        setState(() { _conductor = local; _cargando = false; });
+        _fadeCtrl.forward();
+        await _extraerColor(_conductor?['foto_carnet']);
+      }
+
+      // 2. Supabase
       final cRes = await _svc.obtenerConductor();
       final tRes = await _svc.obtenerContratoConductor();
+      if (!mounted) return;
+
       if (cRes['exito'] == true) {
         _conductor = cRes['conductor'];
+        await _store.guardarObjeto('conductor_data', _conductor!);
         await _extraerColor(_conductor?['foto_carnet']);
       }
       if (tRes['exito'] == true) _contrato = tRes['contrato'];
+
     } catch (_) {} finally {
-      if (mounted) {
-        setState(() => _cargando = false);
-        _fadeCtrl.forward();
+      if (!mounted) return;
+
+      // 3. Fallback final: construir perfil mínimo desde CI guardado
+      if (_conductor == null) {
+        final ci    = _store.obtenerCiGuardado() ?? _store.obtenerCIBio() ?? '—';
+        final local = _store.obtenerObjeto('conductor_data');
+        _conductor  = local ?? {
+          'ci':     ci,
+          'nombre': 'Conductor',
+          'apellido': ci,
+          'estado': 'inactivo',
+          'empresa': '—',
+          'numero_bus': '—',
+          'saldo_comisiones': 0,
+        };
       }
+
+      setState(() => _cargando = false);
+      if (!_fadeCtrl.isCompleted) _fadeCtrl.forward();
     }
   }
 
@@ -195,7 +223,7 @@ class _PerfilConductorScreenState extends State<PerfilConductorScreen>
     );
     if (ok == true) {
       await _store.guardar('tipo_usuario', '');
-      if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+      if (mounted) Navigator.of(context).pushNamedAndRemoveUntil('/bienvenida', (route) => false);
     }
   }
 

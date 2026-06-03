@@ -27,7 +27,14 @@ class _OnboardingScreenState extends State<OnboardingScreen>
         .animate(CurvedAnimation(parent: _ctrl, curve: Curves.easeOut));
     _ctrl.forward();
     themeNotifier.addListener(_rebuild);
+    // Cargar cuentas al init
     _cuentasRegistradas = widget.storageService.obtenerCuentasRegistradas();
+  }
+
+  void _refresh() {
+    setState(() {
+      _cuentasRegistradas = widget.storageService.obtenerCuentasRegistradas();
+    });
   }
 
   @override
@@ -47,7 +54,10 @@ class _OnboardingScreenState extends State<OnboardingScreen>
 
   Future<void> _animarSiguiente() async {
     await _ctrl.reverse();
-    setState(() => _paso = 1);
+    setState(() {
+      _paso = 1;
+      _cuentasRegistradas = widget.storageService.obtenerCuentasRegistradas();
+    });
     _ctrl.forward();
   }
 
@@ -146,7 +156,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
             color: prim,
             onTap: () async {
               await widget.storageService.marcarLanzamiento();
-              Navigator.of(context).pushNamed('/login');
+              Navigator.of(context).pushReplacementNamed('/bienvenida');
             },
             dark: dark,
           ),
@@ -185,12 +195,18 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                 ? 'Ya tienes una cuenta de pasajero.'
                 : 'Paga tu tarifa con QR, recarga saldo\ny sigue tus viajes.',
             color: NothingTheme.accentBlue,
-            disabled: _cuentasRegistradas.contains('usuario'),
+            yaRegistrado: _cuentasRegistradas.contains('usuario'),
             dark: dark, div: div, surf: surf, prim: prim, sec: sec,
-            onTap: _cuentasRegistradas.contains('usuario') ? null : () async {
+            onTap: () async {
               await widget.storageService.marcarLanzamiento();
-              await widget.storageService.guardarTipoSesion('usuario');
-              Navigator.of(context).pushNamed('/registro-escanear');
+              if (_cuentasRegistradas.contains('usuario')) {
+                // Ya tiene cuenta — ir directo a bienvenida
+                await widget.storageService.guardarTipoSesion('usuario');
+                Navigator.of(context).pushReplacementNamed('/bienvenida');
+              } else {
+                await widget.storageService.guardarTipoSesion('usuario');
+                Navigator.of(context).pushNamed('/registro-escanear');
+              }
             },
           ),
           const SizedBox(height: 16),
@@ -203,12 +219,18 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                 ? 'Ya tienes una cuenta de conductor.'
                 : 'Escanea QR de pasajeros,\ngestiona tus viajes y ganancias.',
             color: NothingTheme.accentOrange,
-            disabled: _cuentasRegistradas.contains('conductor'),
+            yaRegistrado: _cuentasRegistradas.contains('conductor'),
             dark: dark, div: div, surf: surf, prim: prim, sec: sec,
-            onTap: _cuentasRegistradas.contains('conductor') ? null : () async {
+            onTap: () async {
               await widget.storageService.marcarLanzamiento();
-              await widget.storageService.guardarTipoSesion('conductor');
-              Navigator.of(context).pushNamed('/registro-conductor');
+              if (_cuentasRegistradas.contains('conductor')) {
+                // Ya tiene cuenta — ir directo a login conductor
+                await widget.storageService.guardarTipoSesion('conductor');
+                Navigator.of(context).pushReplacementNamed('/login-conductor');
+              } else {
+                await widget.storageService.guardarTipoSesion('conductor');
+                Navigator.of(context).pushNamed('/registro-conductor');
+              }
             },
           ),
 
@@ -305,75 +327,81 @@ class _TipoCard extends StatelessWidget {
   final String titulo, desc;
   final Color color;
   final bool dark;
-  final bool disabled;
+  final bool yaRegistrado;
   final Color div, surf, prim, sec;
   final VoidCallback? onTap;
 
   const _TipoCard({required this.icon, required this.titulo,
       required this.desc, required this.color, required this.dark,
       required this.div, required this.surf, required this.prim,
-      required this.sec, required this.onTap, this.disabled = false});
+      required this.sec, required this.onTap, this.yaRegistrado = false});
 
   @override
   Widget build(BuildContext context) {
-    final effectiveColor = disabled ? sec : color;
-    return Opacity(
-      opacity: disabled ? 0.5 : 1.0,
-      child: GestureDetector(
-        onTap: disabled ? null : onTap,
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            color: surf,
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-                color: disabled ? div : color.withOpacity(0.35),
-                width: disabled ? 0.5 : 1),
-          ),
-          child: Row(children: [
-            Container(
-              width: 52, height: 52,
-              decoration: BoxDecoration(
-                color: effectiveColor.withOpacity(0.10),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Icon(icon, color: effectiveColor, size: 26),
-            ),
-            const SizedBox(width: 16),
-            Expanded(child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(children: [
-                  Text(titulo, style: TextStyle(
-                      fontFamily: 'monospace', fontSize: 14,
-                      fontWeight: FontWeight.w900, letterSpacing: 1.5,
-                      color: disabled ? sec : prim)),
-                  if (disabled) ...[
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: NothingTheme.accentGreen.withOpacity(0.15),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                      child: const Text('YA REGISTRADO', style: TextStyle(
-                          fontFamily: 'monospace', fontSize: 7,
-                          fontWeight: FontWeight.w700, letterSpacing: 1,
-                          color: NothingTheme.accentGreen)),
-                    ),
-                  ],
-                ]),
-                const SizedBox(height: 4),
-                Text(desc, style: TextStyle(
-                    fontFamily: 'monospace', fontSize: 10,
-                    color: sec, height: 1.5)),
-              ],
-            )),
-            if (!disabled)
-              Icon(Icons.arrow_forward_ios, size: 12, color: color),
-          ]),
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(20),
+        decoration: BoxDecoration(
+          color: surf,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: color.withOpacity(0.35), width: 1),
         ),
+        child: Row(children: [
+          Container(
+            width: 52, height: 52,
+            decoration: BoxDecoration(
+              color: color.withOpacity(0.10),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(icon, color: color, size: 26),
+          ),
+          const SizedBox(width: 16),
+          Expanded(child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                Text(titulo, style: TextStyle(
+                    fontFamily: 'monospace', fontSize: 14,
+                    fontWeight: FontWeight.w900, letterSpacing: 1.5,
+                    color: prim)),
+                if (yaRegistrado) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: NothingTheme.accentGreen.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: const Text('YA REGISTRADO', style: TextStyle(
+                        fontFamily: 'monospace', fontSize: 7,
+                        fontWeight: FontWeight.w700, letterSpacing: 1,
+                        color: NothingTheme.accentGreen)),
+                  ),
+                ],
+              ]),
+              const SizedBox(height: 4),
+              Text(desc, style: TextStyle(
+                  fontFamily: 'monospace', fontSize: 10,
+                  color: sec, height: 1.5)),
+            ],
+          )),
+          // Si ya está registrado mostrar "INGRESAR", si no flecha
+          if (yaRegistrado)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: color,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Text('INGRESAR', style: TextStyle(
+                  fontFamily: 'monospace', fontSize: 8,
+                  fontWeight: FontWeight.w700, color: Colors.black)),
+            )
+          else
+            Icon(Icons.arrow_forward_ios, size: 12, color: color),
+        ]),
       ),
     );
   }

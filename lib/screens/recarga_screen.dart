@@ -93,37 +93,15 @@ class _RecargaScreenState extends State<RecargaScreen> {
       );
 
       if (resultado['exito'] == true) {
-        setState(() {
-          _mensajeExito = 'Recarga iniciada. Serás redirigido a PayPal...';
-          _cargando = false;
-        });
-
-        // Mostrar éxito
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('✓ Recarga de Bs. ${_montoActual.toStringAsFixed(2)} exitosa'),
-            backgroundColor: NothingTheme.success,
-            duration: const Duration(seconds: 2),
-          ),
-        );
-
-        // Esperar un momento y actualizar perfil
-        await Future.delayed(const Duration(seconds: 2));
-        
         if (mounted) {
-          // Actualizar perfil para tener el nuevo saldo
-          await _actualizarPerfilYSaldo();
-          
-          // Mostrar mensaje adicional
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('✓ Saldo actualizado correctamente'),
+            SnackBar(
+              content: Text(
+                  '✓ Recarga de Bs. ${_montoActual.toStringAsFixed(2)} exitosa'),
               backgroundColor: NothingTheme.success,
-              duration: Duration(seconds: 2),
+              duration: const Duration(seconds: 2),
             ),
           );
-          
-          // Regresar a la pantalla anterior
           Navigator.of(context).pop();
         }
       } else {
@@ -204,7 +182,8 @@ class _RecargaScreenState extends State<RecargaScreen> {
             // Botones de monto rápido
             Row(
               children: _montosRapidos.map((monto) {
-                final isSelected = !_usarPersonalizado && _montoSeleccionado == monto;
+                final isSelected =
+                    !_usarPersonalizado && _montoSeleccionado == monto;
                 return Expanded(
                   child: GestureDetector(
                     onTap: () {
@@ -217,10 +196,14 @@ class _RecargaScreenState extends State<RecargaScreen> {
                       margin: const EdgeInsets.symmetric(horizontal: 4),
                       padding: const EdgeInsets.symmetric(vertical: 16),
                       decoration: BoxDecoration(
-                        color: isSelected ? NothingTheme.accentGreen : NothingTheme.surface,
+                        color: isSelected
+                            ? NothingTheme.accentGreen
+                            : NothingTheme.surface,
                         borderRadius: BorderRadius.circular(12),
                         border: Border.all(
-                          color: isSelected ? NothingTheme.accentGreen : NothingTheme.divider,
+                          color: isSelected
+                              ? NothingTheme.accentGreen
+                              : NothingTheme.divider,
                           width: 0.5,
                         ),
                       ),
@@ -229,7 +212,9 @@ class _RecargaScreenState extends State<RecargaScreen> {
                           'Bs. ${monto.toStringAsFixed(0)}',
                           style: NothingTheme.body.copyWith(
                             fontWeight: FontWeight.bold,
-                            color: isSelected ? NothingTheme.background : NothingTheme.primary,
+                            color: isSelected
+                                ? NothingTheme.background
+                                : NothingTheme.primary,
                           ),
                         ),
                       ),
@@ -250,10 +235,14 @@ class _RecargaScreenState extends State<RecargaScreen> {
               child: Container(
                 padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
-                  color: _usarPersonalizado ? NothingTheme.accentBlue.withOpacity(0.1) : NothingTheme.surface,
+                  color: _usarPersonalizado
+                      ? NothingTheme.accentBlue.withOpacity(0.1)
+                      : NothingTheme.surface,
                   borderRadius: BorderRadius.circular(12),
                   border: Border.all(
-                    color: _usarPersonalizado ? NothingTheme.accentBlue : NothingTheme.divider,
+                    color: _usarPersonalizado
+                        ? NothingTheme.accentBlue
+                        : NothingTheme.divider,
                     width: 0.5,
                   ),
                 ),
@@ -262,18 +251,23 @@ class _RecargaScreenState extends State<RecargaScreen> {
                     Icon(
                       Icons.edit_note,
                       size: 20,
-                      color: _usarPersonalizado ? NothingTheme.accentBlue : NothingTheme.secondary,
+                      color: _usarPersonalizado
+                          ? NothingTheme.accentBlue
+                          : NothingTheme.secondary,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: _usarPersonalizado
                           ? TextField(
                               autofocus: true,
-                              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                              keyboardType:
+                                  const TextInputType.numberWithOptions(
+                                      decimal: true),
                               style: NothingTheme.body,
                               decoration: InputDecoration(
                                 hintText: 'Ingresa un monto personalizado',
-                                hintStyle: NothingTheme.body.copyWith(color: NothingTheme.secondary),
+                                hintStyle: NothingTheme.body
+                                    .copyWith(color: NothingTheme.secondary),
                                 border: InputBorder.none,
                                 isDense: true,
                               ),
@@ -288,7 +282,8 @@ class _RecargaScreenState extends State<RecargaScreen> {
                             )
                           : Text(
                               'Monto personalizado',
-                              style: NothingTheme.body.copyWith(color: NothingTheme.secondary),
+                              style: NothingTheme.body
+                                  .copyWith(color: NothingTheme.secondary),
                             ),
                     ),
                     if (_usarPersonalizado && _montoPersonalizado > 0)
@@ -314,9 +309,12 @@ class _RecargaScreenState extends State<RecargaScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _buildResumenRow('Monto a recargar', FormateoHelper.formatearMoneda(_montoActual)),
+                  _buildResumenRow('Monto a recargar',
+                      FormateoHelper.formatearMoneda(_montoActual)),
                   const SizedBox(height: 8),
-                  _buildResumenRow('Comisión PayPal (3%)', FormateoHelper.formatearMoneda(_comision), color: NothingTheme.accentOrange),
+                  _buildResumenRow('Comisión PayPal (3%)',
+                      FormateoHelper.formatearMoneda(_comision),
+                      color: NothingTheme.accentOrange),
                   const Divider(color: NothingTheme.divider, height: 24),
                   _buildResumenRow(
                     'Saldo a recibir',
@@ -345,7 +343,8 @@ class _RecargaScreenState extends State<RecargaScreen> {
               padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
-                  const Icon(Icons.security, size: 18, color: NothingTheme.accentGreen),
+                  const Icon(Icons.security,
+                      size: 18, color: NothingTheme.accentGreen),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
@@ -363,7 +362,8 @@ class _RecargaScreenState extends State<RecargaScreen> {
     );
   }
 
-  Widget _buildResumenRow(String label, String value, {Color? color, bool bold = false}) {
+  Widget _buildResumenRow(String label, String value,
+      {Color? color, bool bold = false}) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [

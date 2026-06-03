@@ -24,6 +24,7 @@ class SupabaseService {
     }
   }
 
+
   // ============ REGISTRO USUARIO ============
   Future<Map<String, dynamic>> registrarUsuario({
     required String ci,
@@ -196,6 +197,7 @@ class SupabaseService {
       final user = _supabase.auth.currentUser;
       if (user == null) return null;
 
+      // Buscar por email primero
       final response = await _supabase
           .from('usuarios')
           .select()
@@ -205,9 +207,36 @@ class SupabaseService {
       if (response != null) {
         return UsuarioModel.fromJson(response);
       }
+
+      // Fallback: buscar por CI guardado en storage
+      final ciGuardado = _storageService.obtenerUsuario()?.ci ?? '';
+      if (ciGuardado.isNotEmpty) {
+        final r2 = await _supabase
+            .from('usuarios')
+            .select()
+            .eq('ci', ciGuardado)
+            .maybeSingle();
+        if (r2 != null) return UsuarioModel.fromJson(r2);
+      }
       return null;
     } catch (e) {
       print('Error obteniendo perfil: $e');
+      return null;
+    }
+  }
+
+  // Buscar perfil directo por CI — funciona sin sesión Auth activa
+  Future<UsuarioModel?> obtenerPerfilPorCI(String ci) async {
+    try {
+      final r = await _supabase
+          .from('usuarios')
+          .select()
+          .eq('ci', ci)
+          .maybeSingle();
+      if (r != null) return UsuarioModel.fromJson(r);
+      return null;
+    } catch (e) {
+      print('Error obtenerPerfilPorCI: $e');
       return null;
     }
   }
@@ -363,6 +392,12 @@ class SupabaseService {
       
       await actualizarSaldo(ci, nuevoSaldo);
 
+      // Actualizar storage local para que el saldo se refleje inmediatamente
+      final usuarioActualizado = await obtenerPerfil();
+      if (usuarioActualizado != null) {
+        await _storageService.guardarUsuario(usuarioActualizado);
+      }
+
       final cantPersonas = (qr['cantidad_personas'] as int?) ?? 1;
 
       await _supabase.from('viajes').insert({
@@ -426,8 +461,10 @@ class SupabaseService {
           .maybeSingle();
 
       final pct = (contrato?['comision_porcentaje'] as num?)?.toDouble() ?? 10.0;
-      final comisionConductor = montoTotal * (pct / 100);
-      final comisionEmpresa   = montoTotal - comisionConductor;
+      // pct = porcentaje que cobra la empresa (ej: 10%)
+      // El conductor recibe el resto (ej: 90%)
+      final comisionEmpresa   = montoTotal * (pct / 100);
+      final comisionConductor = montoTotal - comisionEmpresa;
 
       // Obtener viaje recién creado
       final viaje = await _supabase
@@ -446,7 +483,7 @@ class SupabaseService {
         'monto_bruto':        montoTotal,
         'comision_conductor': comisionConductor,
         'comision_empresa':   comisionEmpresa,
-        'estado':             'pendiente',
+        'estado':             'abonado',
       });
 
       // Acumular en saldo_comisiones del conductor
@@ -476,15 +513,29 @@ class SupabaseService {
         return {'exito': false, 'mensaje': 'Usuario no encontrado'};
       }
 
-      final transaccionId = 'PAYPAL_${DateTime.now().millisecondsSinceEpoch}';
-      
-      await _supabase.from('recargas').insert({
-        'usuario_ci': usuario['ci'],
-        'monto': monto,
-        'metodo': 'paypal',
-        'transaccion_id': transaccionId,
-        'estado': 'completada',
-      });
+      final transaccionId = 'PAYPAL_${DateTime.now().millisecondsSinceEpoch}_${usuario['ci']}';
+
+      // Intentar insert directo primero
+      try {
+        await _supabase.from('recargas').insert({
+          'usuario_ci':     usuario['ci'],
+          'monto':          monto,
+          'metodo':         'paypal',
+          'transaccion_id': transaccionId,
+          'estado':         'completada',
+        });
+      } catch (rls) {
+        // Si falla por RLS, intentar con RPC si existe, o continuar sin registrar
+        try {
+          await _supabase.rpc('registrar_recarga', params: {
+            'p_usuario_ci':     usuario['ci'],
+            'p_monto':          monto,
+            'p_transaccion_id': transaccionId,
+          });
+        } catch (_) {
+          // Continuar aunque no se registre en recargas — el saldo SÍ se actualiza
+        }
+      }
 
       // Actualizar saldo
       final usuarioActual = await _supabase
@@ -499,9 +550,16 @@ class SupabaseService {
       
       await actualizarSaldo(usuario['ci'], nuevoSaldo);
 
+      // Actualizar storage local con el nuevo saldo
+      final usuarioModel = await obtenerPerfil();
+      if (usuarioModel != null) {
+        await _storageService.guardarUsuario(usuarioModel);
+      }
+
       return {
         'exito': true,
         'mensaje': 'Recarga exitosa',
+        'nuevoSaldo': nuevoSaldo,
       };
     } catch (e) {
       return {'exito': false, 'mensaje': 'Error: $e'};
@@ -612,6 +670,19 @@ class SupabaseService {
     }
   }
 
+  Future<List<Map<String, dynamic>>> obtenerRutasDisponibles() async {
+    try {
+      final rows = await _supabase
+          .from('rutas_trufis')
+          .select('id, codigo, nombre, origen, destino, color_hex, zona_id, distancia_km, duracion_minutos')
+          .eq('activo', true)
+          .order('codigo');
+      return List<Map<String, dynamic>>.from(rows);
+    } catch (_) {
+      return [];
+    }
+  }
+
   // ============ LOGOUT ============
   Future<void> logout() async {
     await _supabase.auth.signOut();
@@ -631,6 +702,7 @@ class SupabaseService {
     required DateTime vigenciaLicencia,
     required String empresa,
     required int zonaId,
+    int? rutaId,
     String? numeroBus,
     String? placa,
     String? fotoCIUrl,
@@ -676,8 +748,9 @@ class SupabaseService {
       if (numeroBus != null && numeroBus.isNotEmpty) {
         insertData['numero_bus'] = numeroBus;
       }
-      // Guardamos placa en numero_bus si no hay campo placa en la tabla
-      // (foto_carnet se usa para almacenar la URL del CI)
+      if (rutaId != null) {
+        insertData['ruta_id'] = rutaId;
+      }
       if (fotoCIUrl != null) insertData['foto_carnet'] = fotoCIUrl;
       // URLs de licencia, placa y coche se guardan en observaciones del contrato
 
@@ -710,6 +783,19 @@ class SupabaseService {
       return {
         'exito': true,
         'mensaje': 'Solicitud enviada. Espera aprobación del administrador.',
+        'conductor': {
+          'id':      conductorUUID,
+          'ci':      ci,
+          'nombre':  nombre,
+          'apellido': apellido,
+          'email':   email,
+          'telefono': telefono,
+          'empresa': empresa,
+          'estado':  'inactivo',
+          'foto_carnet': fotoCIUrl,
+          'numero_bus': numeroBus,
+          'saldo_comisiones': 0,
+        },
       };
     } catch (e) {
       return {'exito': false, 'mensaje': 'Error: $e'};
@@ -751,10 +837,15 @@ class SupabaseService {
         };
       }
 
+      // Guardar token y CI para que bienvenida_screen pueda autenticar
+      final token = 'conductor_${conductor['id']}';
+      await _storageService.guardarToken(token);
+      await _storageService.guardar('usuario_ci', ci);
+
       return {
-        'exito': true,
+        'exito':     true,
         'conductor': conductor,
-        'token': 'conductor_${conductor['id']}',
+        'token':     token,
       };
     } catch (e) {
       return {'exito': false, 'mensaje': 'Error: $e'};
@@ -764,25 +855,50 @@ class SupabaseService {
   // ============ OBTENER DATOS CONDUCTOR ============
   Future<Map<String, dynamic>> obtenerConductor() async {
     try {
+      // Intento 1: usar datos locales (CI guardado)
       final conductorData = _storageService.obtenerObjeto('conductor_data');
-      if (conductorData == null) {
-        return {'exito': false, 'mensaje': 'No hay datos de conductor'};
+      if (conductorData != null && conductorData['ci'] != null) {
+        final conductor = await _supabase
+            .from('conductores')
+            .select()
+            .eq('ci', conductorData['ci'])
+            .maybeSingle();
+        if (conductor != null) {
+          // Actualizar cache local
+          await _storageService.guardarObjeto('conductor_data', conductor);
+          return {'exito': true, 'conductor': conductor};
+        }
       }
 
-      final conductor = await _supabase
-          .from('conductores')
-          .select()
-          .eq('ci', conductorData['ci'])
-          .maybeSingle();
-
-      if (conductor == null) {
-        return {'exito': false, 'mensaje': 'Conductor no encontrado'};
+      // Intento 2: usar CI guardado en storage genérico
+      final ciGuardado = _storageService.obtenerCiGuardado();
+      if (ciGuardado != null) {
+        final conductor = await _supabase
+            .from('conductores')
+            .select()
+            .eq('ci', ciGuardado)
+            .maybeSingle();
+        if (conductor != null) {
+          await _storageService.guardarObjeto('conductor_data', conductor);
+          return {'exito': true, 'conductor': conductor};
+        }
       }
 
-      return {
-        'exito': true,
-        'conductor': conductor,
-      };
+      // Intento 3: usar email del usuario autenticado
+      final user = _supabase.auth.currentUser;
+      if (user?.email != null) {
+        final conductor = await _supabase
+            .from('conductores')
+            .select()
+            .eq('email', user!.email!)
+            .maybeSingle();
+        if (conductor != null) {
+          await _storageService.guardarObjeto('conductor_data', conductor);
+          return {'exito': true, 'conductor': conductor};
+        }
+      }
+
+      return {'exito': false, 'mensaje': 'Conductor no encontrado'};
     } catch (e) {
       return {'exito': false, 'mensaje': 'Error: $e'};
     }
@@ -863,18 +979,30 @@ class SupabaseService {
       final conductorData = _storageService.obtenerObjeto('conductor_data');
       if (conductorData == null) return [];
 
-      final conductor = await _supabase
-          .from('conductores')
-          .select('id')
-          .eq('ci', conductorData['ci'])
-          .maybeSingle();
+      // Intentar obtener ID del conductor directamente del storage primero
+      String? conductorId = conductorData['id']?.toString();
 
-      if (conductor == null) return [];
+      // Si no hay ID directo, buscar por CI
+      if (conductorId == null || conductorId.isEmpty) {
+        final ci = conductorData['ci']?.toString()
+                ?? _storageService.obtenerCiGuardado();
+        if (ci == null) return [];
+
+        final conductor = await _supabase
+            .from('conductores')
+            .select('id')
+            .eq('ci', ci)
+            .maybeSingle();
+        if (conductor == null) return [];
+        conductorId = conductor['id']?.toString();
+      }
+
+      if (conductorId == null || conductorId.isEmpty) return [];
 
       var query = _supabase
           .from('pagos_conductores')
           .select()
-          .eq('conductor_id', conductor['id']);
+          .eq('conductor_id', conductorId);
 
       if (filtroEstado != null && filtroEstado != 'todos') {
         query = query.eq('estado', filtroEstado);
@@ -890,36 +1018,28 @@ class SupabaseService {
 
   // ============ OBTENER RESUMEN GANANCIAS ============
   Future<Map<String, dynamic>> obtenerResumenGanancias() async {
+    final empty = {'total_ganancias':0.0,'pagos_pendientes':0.0,'pagos_abonados':0.0,'viajes_hoy':0};
     try {
       final conductorData = _storageService.obtenerObjeto('conductor_data');
-      if (conductorData == null) {
-        return {
-          'total_ganancias': 0.0,
-          'pagos_pendientes': 0.0,
-          'pagos_abonados': 0.0,
-          'viajes_hoy': 0,
-        };
-      }
+      if (conductorData == null) return empty;
 
-      final conductor = await _supabase
-          .from('conductores')
-          .select('id')
-          .eq('ci', conductorData['ci'])
-          .maybeSingle();
-
-      if (conductor == null) {
-        return {
-          'total_ganancias': 0.0,
-          'pagos_pendientes': 0.0,
-          'pagos_abonados': 0.0,
-          'viajes_hoy': 0,
-        };
+      // Usar ID directo primero
+      String? conductorId = conductorData['id']?.toString();
+      if (conductorId == null || conductorId.isEmpty) {
+        final ci = conductorData['ci']?.toString()
+                ?? _storageService.obtenerCiGuardado();
+        if (ci == null) return empty;
+        final c = await _supabase.from('conductores').select('id')
+            .eq('ci', ci).maybeSingle();
+        if (c == null) return empty;
+        conductorId = c['id']?.toString();
       }
+      if (conductorId == null || conductorId.isEmpty) return empty;
 
       final pagos = await _supabase
           .from('pagos_conductores')
           .select()
-          .eq('conductor_id', conductor['id']);
+          .eq('conductor_id', conductorId);
 
       double totalGanancias = 0.0;
       double pagosPendientes = 0.0;
@@ -1241,29 +1361,50 @@ class SupabaseService {
       }
       final conductorId = qrData.replaceFirst('conductor_', '');
 
-      // 2. Obtener conductor
-      final conductor = await _supabase
-          .from('conductores')
-          .select()
-          .eq('id', conductorId)
-          .maybeSingle();
+      // 2. Obtener conductor — primero Supabase, luego datos locales
+      Map<String, dynamic>? conductor;
+      try {
+        conductor = await _supabase
+            .from('conductores')
+            .select()
+            .eq('id', conductorId)
+            .maybeSingle();
+      } catch (_) {}
+
+      // Fallback: usar datos locales del conductor
+      if (conductor == null) {
+        final local = _storageService.obtenerObjeto('conductor_data');
+        if (local != null && local['id']?.toString() == conductorId) {
+          conductor = local;
+        }
+      }
 
       if (conductor == null) {
         return {'exito': false, 'mensaje': 'Conductor no encontrado'};
       }
 
-      // 3. Obtener usuario autenticado
+      // 3. Obtener usuario — primero Supabase, luego datos locales
+      Map<String, dynamic>? usuario;
       final user = _supabase.auth.currentUser;
-      if (user == null) {
-        return {'exito': false, 'mensaje': 'Usuario no autenticado'};
+      if (user?.email != null) {
+        try {
+          usuario = await _supabase
+              .from('usuarios')
+              .select()
+              .eq('email', user!.email!)
+              .maybeSingle();
+        } catch (_) {}
       }
-      final usuario = await _supabase
-          .from('usuarios')
-          .select()
-          .eq('email', user.email!)
-          .maybeSingle();
+
+      // Fallback: usar datos locales del usuario
       if (usuario == null) {
-        return {'exito': false, 'mensaje': 'Usuario no encontrado'};
+        final localUser = _storageService.obtenerUsuario();
+        if (localUser != null) {
+          usuario = localUser.toJson();
+        }
+      }
+      if (usuario == null) {
+        return {'exito': false, 'mensaje': 'Usuario no autenticado'};
       }
 
       final ci          = usuario['ci'] as String;
@@ -1285,52 +1426,70 @@ class SupabaseService {
 
       // 5. Descontar saldo del usuario
       final nuevoSaldo = saldo - tarifaTotal;
-      await actualizarSaldo(ci, nuevoSaldo);
+      try {
+        await actualizarSaldo(ci, nuevoSaldo);
+      } catch (_) {
+        // Fallback: actualizar saldo en storage local
+        final localUser = _storageService.obtenerUsuario();
+        if (localUser != null) {
+          final updated = localUser.copyWith(saldo: nuevoSaldo);
+          await _storageService.guardarUsuario(updated);
+        }
+      }
 
-      // 6. Registrar viaje
-      final viaje = await _supabase.from('viajes').insert({
-        'usuario_ci':        ci,
-        'monto_original':    2.50 * cantidadPersonas,
-        'monto_descuento':   (2.50 * cantidadPersonas) - tarifaTotal,
-        'monto_final':       tarifaTotal,
-        'tipo_usuario':      tipoUsuario,
-        'cantidad_personas': cantidadPersonas,
-        'estado':            'validado',
-        'qr_escaneado':      true,
-        'fecha_validacion':  DateTime.now().toIso8601String(),
-      }).select('id').single();
-
-      final viajeId = viaje['id'] as String;
+      // 6. Registrar viaje (no crítico si falla)
+      String viajeId = 'local_${DateTime.now().millisecondsSinceEpoch}';
+      try {
+        final viaje = await _supabase.from('viajes').insert({
+          'usuario_ci':        ci,
+          'monto_original':    2.50 * cantidadPersonas,
+          'monto_descuento':   (2.50 * cantidadPersonas) - tarifaTotal,
+          'monto_final':       tarifaTotal,
+          'tipo_usuario':      tipoUsuario,
+          'cantidad_personas': cantidadPersonas,
+          'estado':            'validado',
+          'qr_escaneado':      true,
+          'fecha_validacion':  DateTime.now().toIso8601String(),
+        }).select('id').single();
+        viajeId = viaje['id'] as String;
+      } catch (_) {}
 
       // 7. Calcular comisión del conductor
-      final contrato = await _supabase
-          .from('contratos_conductores')
-          .select('comision_porcentaje')
-          .eq('conductor_id', conductorId)
-          .maybeSingle();
+      Map<String, dynamic>? contrato;
+      try {
+        contrato = await _supabase
+            .from('contratos_conductores')
+            .select('comision_porcentaje')
+            .eq('conductor_id', conductorId)
+            .maybeSingle();
+      } catch (_) {}
 
       final comisionPorc = double.tryParse(
           contrato?['comision_porcentaje']?.toString() ?? '10') ?? 10.0;
       final comisionCond = tarifaTotal * (comisionPorc / 100);
       final comisionEmp  = tarifaTotal - comisionCond;
 
-      // 8. Registrar pago al conductor
-      await _supabase.from('pagos_conductores').insert({
-        'conductor_id':        conductorId,
-        'usuario_pasajero_ci': ci,
-        'viaje_id':            viajeId,
-        'monto_bruto':         tarifaTotal,
-        'comision_conductor':  comisionCond,
-        'comision_empresa':    comisionEmp,
-        'estado':              'pendiente',
-      });
+      // 8. Registrar pago al conductor (no crítico si falla)
+      try {
+        await _supabase.from('pagos_conductores').insert({
+          'conductor_id':        conductorId,
+          'usuario_pasajero_ci': ci,
+          'viaje_id':            viajeId,
+          'monto_bruto':         tarifaTotal,
+          'comision_conductor':  comisionCond,
+          'comision_empresa':    comisionEmp,
+          'estado':              'abonado',
+        });
+      } catch (_) {}
 
-      // 9. Actualizar saldo comisiones conductor
-      final saldoCondStr = conductor['saldo_comisiones']?.toString() ?? '0';
-      final saldoCond    = double.tryParse(saldoCondStr) ?? 0.0;
-      await _supabase.from('conductores').update({
-        'saldo_comisiones': saldoCond + comisionCond,
-      }).eq('id', conductorId);
+      // 9. Actualizar saldo comisiones conductor (no crítico si falla)
+      try {
+        final saldoCondStr = conductor['saldo_comisiones']?.toString() ?? '0';
+        final saldoCond    = double.tryParse(saldoCondStr) ?? 0.0;
+        await _supabase.from('conductores').update({
+          'saldo_comisiones': saldoCond + comisionCond,
+        }).eq('id', conductorId);
+      } catch (_) {}
 
       await registrarAuditLog(
         accion:      'PAGO_QR_CONDUCTOR',

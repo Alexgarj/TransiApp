@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:intl/intl.dart';
 import 'package:geolocator/geolocator.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import '../services/supabase_service.dart';
 import '../services/storage_service.dart';
 import '../theme/nothing_theme.dart';
@@ -43,9 +47,10 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   int   _segundos = 0;
 
   // ── Mapa ──
-  GoogleMapController? _mapCtrl;
-  final Set<Marker> _markers = {};
-  final Set<Polyline> _polylines = {};
+  final MapController _mapCtrl  = MapController();
+  bool _mapaListo = false;
+  final List<Marker>   _markers   = [];
+  final List<Polyline> _polylines = [];
 
   // ── QR Scanner ──
   bool _escaneando      = false;
@@ -66,6 +71,12 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
     supabaseService = SupabaseService(storageService);
     themeNotifier.addListener(_rebuild);
     _cargarDatos();
+    // Iniciar GPS automáticamente si el ajuste está activado
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await storageService.init();
+      final autoGps = storageService.obtenerPreferencia('cond_gps_auto') == 'true';
+      if (autoGps && mounted) _iniciarServicio();
+    });
   }
 
   @override
@@ -73,7 +84,7 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
     _tabCtrl.dispose();
     _detenerServicio();
     _qrCtrl?.dispose();
-    _mapCtrl?.dispose();
+    
     themeNotifier.removeListener(_rebuild);
     super.dispose();
   }
@@ -86,6 +97,12 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   Future<void> _cargarDatos() async {
     setState(() => _cargando = true);
     try {
+      // Cargar datos locales primero para que el QR aparezca de inmediato
+      final localConductor = storageService.obtenerObjeto('conductor_data');
+      if (localConductor != null && conductor == null) {
+        if (mounted) setState(() { conductor = localConductor; _cargando = false; });
+      }
+
       final cRes  = await supabaseService.obtenerConductor();
       final tRes  = await supabaseService.obtenerContratoConductor();
       final gRes  = await supabaseService.obtenerResumenGanancias();
@@ -117,35 +134,116 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   }
 
   void _buildRoutePolyline(Map<String, dynamic> ruta) {
-    final paradas = ruta['paradas'];
+    var paradas = ruta['paradas'];
     if (paradas == null) return;
+
+    if (paradas is String) {
+      try { paradas = jsonDecode(paradas); } catch (_) { return; }
+    }
+
     try {
       final List pts = paradas is List ? paradas : [];
-      final points = pts.map<LatLng>((p) =>
-          LatLng((p['lat'] as num).toDouble(), (p['lng'] as num).toDouble())).toList();
+      if (pts.length < 2) return;
+
+      final points = <LatLng>[];
+      for (final p in pts) {
+        final lat = double.tryParse(p['lat']?.toString() ?? '');
+        final lng = double.tryParse(p['lng']?.toString() ??
+                                    p['lon']?.toString() ?? '');
+        if (lat != null && lng != null) points.add(LatLng(lat, lng));
+      }
       if (points.length < 2) return;
-      setState(() {
-        _polylines.add(Polyline(
-          polylineId: const PolylineId('ruta'),
-          points: points,
-          color: NothingTheme.accentOrange,
-          width: 4,
-        ));
-        _markers.add(Marker(
-          markerId: const MarkerId('origen'),
-          position: points.first,
-          infoWindow: InfoWindow(title: 'Origen: ${ruta['origen']}'),
-          icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueOrange),
-        ));
-        _markers.add(Marker(
-          markerId: const MarkerId('destino'),
-          position: points.last,
-          infoWindow: InfoWindow(title: 'Destino: ${ruta['destino']}'),
-          icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueRed),
-        ));
-      });
+
+      // Dibujar línea directa inmediatamente
+      _applyPolylinePoints(points);
+
+      // Luego enriquecer con ruta real via OSRM (calles reales)
+      _fetchOSRMRoute(points);
     } catch (e) {
       debugPrint('Error buildRoutePolyline: $e');
+    }
+  }
+
+  void _applyPolylinePoints(List<LatLng> points) {
+    if (!mounted) return;
+    setState(() {
+      _polylines.clear();
+      _polylines.add(Polyline(
+        points: points,
+        color: NothingTheme.accentOrange,
+        strokeWidth: 5,
+      ));
+      _markers.removeWhere((m) =>
+          m.key == const Key('origen') || m.key == const Key('destino'));
+      _markers.add(Marker(
+        key: const Key('origen'),
+        point: points.first,
+        width: 40, height: 40,
+        child: Container(
+          decoration: BoxDecoration(
+            color: NothingTheme.accentGreen,
+            shape: BoxShape.circle,
+            border: Border.all(color: Colors.white, width: 2),
+          ),
+          child: const Icon(Icons.trip_origin, color: Colors.white, size: 20),
+        ),
+      ));
+      _markers.add(Marker(
+        key: const Key('destino'),
+        point: points.last,
+        width: 40, height: 40,
+        child: Container(
+          decoration: BoxDecoration(
+            color: NothingTheme.error,
+            shape: BoxShape.circle,
+            border: Border.all(color: Colors.white, width: 2),
+          ),
+          child: const Icon(Icons.location_on, color: Colors.white, size: 20),
+        ),
+      ));
+    });
+  }
+
+  Future<void> _fetchOSRMRoute(List<LatLng> waypoints) async {
+    try {
+      // Usar máximo 10 waypoints para OSRM
+      final pts = waypoints.length > 10
+          ? [waypoints.first, ...waypoints.sublist(1, 9), waypoints.last]
+          : waypoints;
+
+      final coords = pts.map((p) => '${p.longitude},${p.latitude}').join(';');
+      final url = 'https://router.project-osrm.org/route/v1/driving/$coords'
+          '?overview=full&geometries=geojson';
+
+      final res = await http.get(Uri.parse(url))
+          .timeout(const Duration(seconds: 10));
+
+      if (res.statusCode != 200) return;
+
+      final data = jsonDecode(res.body);
+      final routes = data['routes'] as List?;
+      if (routes == null || routes.isEmpty) return;
+
+      final coords2 = routes[0]['geometry']['coordinates'] as List;
+      final routePoints = coords2
+          .map<LatLng>((c) => LatLng((c[1] as num).toDouble(), (c[0] as num).toDouble()))
+          .toList();
+
+      if (routePoints.length < 2) return;
+
+      if (mounted) {
+        setState(() {
+          _polylines.clear();
+          _polylines.add(Polyline(
+            points: routePoints,
+            color: NothingTheme.accentOrange,
+            strokeWidth: 5,
+          ));
+        });
+      }
+    } catch (e) {
+      debugPrint('OSRM route error: $e');
+      // Fallback ya está pintado (línea directa)
     }
   }
 
@@ -177,11 +275,8 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
       await _publicarUbicacion(pos, enServicio: true);
 
       // Mover cámara del mapa
-      if (mounted && _mapCtrl != null) {
-        try {
-          _mapCtrl!.animateCamera(CameraUpdate.newLatLngZoom(
-              LatLng(pos.latitude, pos.longitude), 15));
-        } catch (_) {}
+      if (mounted) {
+        if (_mapaListo) _mapCtrl.move(LatLng(pos.latitude, pos.longitude), 15);
       }
 
       _gpsSub = Geolocator.getPositionStream(
@@ -202,6 +297,9 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
         if (mounted) setState(() => _segundos++);
       });
 
+      // Mantener pantalla encendida mientras el conductor está en servicio
+      WakelockPlus.enable();
+
       setState(() {
         _enServicio = true; _iniciandoServ = false;
         _ultimaPos = pos; _segundos = 0;
@@ -215,6 +313,8 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   Future<void> _detenerServicio() async {
     _gpsSub?.cancel(); _gpsSub = null;
     _timerServicio?.cancel(); _timerServicio = null;
+    // Liberar wakelock al detener el servicio
+    WakelockPlus.disable();
     if (conductor != null && _ultimaPos != null) {
       await supabaseService.actualizarUbicacionConductor(
         conductorId: conductor!['id'],
@@ -241,18 +341,24 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   }
 
   void _actualizarMarkerConductor(Position pos) {
-    _markers.removeWhere((m) => m.markerId.value == 'conductor');
+    _markers.removeWhere((m) => m.key == const Key('conductor'));
     _markers.add(Marker(
-      markerId: const MarkerId('conductor'),
-      position: LatLng(pos.latitude, pos.longitude),
-      infoWindow: const InfoWindow(title: 'Mi posición'),
-      icon: BitmapDescriptor.defaultMarkerWithHue(BitmapDescriptor.hueBlue),
+      key: const Key('conductor'),
+      point: LatLng(pos.latitude, pos.longitude),
+      width: 44, height: 44,
+      child: Container(
+        decoration: BoxDecoration(
+          color: NothingTheme.accentBlue,
+          shape: BoxShape.circle,
+          border: Border.all(color: Colors.white, width: 2),
+          boxShadow: [BoxShadow(
+              color: NothingTheme.accentBlue.withOpacity(0.4), blurRadius: 8)],
+        ),
+        child: const Icon(Icons.directions_bus, color: Colors.white, size: 22),
+      ),
     ));
-    if (mounted && _mapCtrl != null) {
-      try {
-        _mapCtrl!.animateCamera(CameraUpdate.newLatLng(
-            LatLng(pos.latitude, pos.longitude)));
-      } catch (_) {}
+    if (mounted) {
+      if (_mapaListo) _mapCtrl.move(LatLng(pos.latitude, pos.longitude), 15);
     }
   }
 
@@ -340,7 +446,7 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
         'monto_bruto':        montoTotal,
         'comision_conductor': comisionCond,
         'comision_empresa':   comisionEmp,
-        'estado':             'pendiente',
+        'estado':             'abonado',
       });
 
       // Actualizar saldo de comisiones del conductor
@@ -470,7 +576,9 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
     final sec  = NothingTheme.sec(dark);
     final div  = NothingTheme.div(dark);
 
-    return Scaffold(
+    return WillPopScope(
+      onWillPop: () async => true, // permite salir de la app normalmente
+      child: Scaffold(
       backgroundColor: bg,
       appBar: NothingAppBar(
         title: 'PANEL CONDUCTOR',
@@ -481,6 +589,46 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
               onPressed: () => Navigator.pushNamed(context, '/ajustes-conductor')),
           IconButton(icon: const Icon(Icons.refresh, size: 20),
               onPressed: _cargarDatos),
+          IconButton(
+            icon: const Icon(Icons.logout, size: 20, color: NothingTheme.error),
+            tooltip: 'Cerrar sesión',
+            onPressed: () async {
+              final confirm = await showDialog<bool>(
+                context: context,
+                builder: (_) => AlertDialog(
+                  backgroundColor: NothingTheme.surf(themeNotifier.isDark),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
+                  title: Text('Cerrar sesión',
+                      style: TextStyle(fontFamily: 'monospace',
+                          color: NothingTheme.prim(themeNotifier.isDark))),
+                  content: Text('¿Seguro que quieres cerrar sesión?',
+                      style: TextStyle(fontFamily: 'monospace', fontSize: 12,
+                          color: NothingTheme.sec(themeNotifier.isDark))),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: const Text('CANCELAR',
+                          style: TextStyle(fontFamily: 'monospace',
+                              color: NothingTheme.accentGreen)),
+                    ),
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: const Text('SALIR',
+                          style: TextStyle(fontFamily: 'monospace',
+                              color: NothingTheme.error)),
+                    ),
+                  ],
+                ),
+              );
+              if (confirm == true && mounted) {
+                await storageService.limpiarSesion();
+                // NO limpiar bio — la huella persiste para el próximo login
+                Navigator.of(context).pushNamedAndRemoveUntil(
+                    '/onboarding', (_) => false);
+              }
+            },
+          ),
         ],
       ),
       body: _cargando
@@ -518,7 +666,8 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
                 ),
               ),
             ]),
-    );
+    ),  // Scaffold
+    );  // WillPopScope
   }
 
   // ─────────────────────────────────────────────
@@ -681,20 +830,29 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   Widget _buildTabMapa(bool dark, Color bg, Color prim, Color sec, Color div) {
     final initialPos = _ultimaPos != null
         ? LatLng(_ultimaPos!.latitude, _ultimaPos!.longitude)
-        : const LatLng(-17.3895, -66.1568); // Cochabamba
+        : const LatLng(-17.3895, -66.1568);
 
     return Stack(children: [
-      GoogleMap(
-        initialCameraPosition: CameraPosition(target: initialPos, zoom: 13),
-        onMapCreated: (ctrl) => _mapCtrl = ctrl,
-        markers: _markers,
-        polylines: _polylines,
-        myLocationEnabled: true,
-        myLocationButtonEnabled: false,
-        mapType: MapType.normal,
-        mapToolbarEnabled: false,
-        zoomControlsEnabled: false,
-        style: dark ? _darkMapStyle : null,
+      // ── Mapa OSM ──
+      FlutterMap(
+        mapController: _mapCtrl,
+        options: MapOptions(
+          initialCenter: initialPos,
+          initialZoom: 14,
+          onMapReady: () => setState(() => _mapaListo = true),
+        ),
+        children: [
+          TileLayer(
+            urlTemplate: dark
+                ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+                : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+            subdomains: const ['a', 'b', 'c', 'd'],
+            userAgentPackageName: 'com.transitapp.app',
+          ),
+          if (_polylines.isNotEmpty)
+            PolylineLayer(polylines: _polylines),
+          MarkerLayer(markers: _markers),
+        ],
       ),
 
       // Botón centrar en mi posición
@@ -703,13 +861,9 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
           heroTag: 'center',
           backgroundColor: NothingTheme.surf(dark),
           onPressed: () {
-            if (_ultimaPos != null) {
-              if (mounted && _mapCtrl != null) {
-                try {
-                  _mapCtrl!.animateCamera(CameraUpdate.newLatLngZoom(
-                      LatLng(_ultimaPos!.latitude, _ultimaPos!.longitude), 15));
-                } catch (_) {}
-              }
+            if (_ultimaPos != null && _mapaListo) {
+              _mapCtrl.move(
+                  LatLng(_ultimaPos!.latitude, _ultimaPos!.longitude), 15);
             }
           },
           child: Icon(Icons.my_location, color: prim, size: 18),
@@ -770,11 +924,33 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
   //  TAB 3 — QR
   // ─────────────────────────────────────────────
   Widget _buildTabQR(bool dark, Color bg, Color prim, Color sec, Color div) {
-    final conductorId = conductor?['id'] as String?;
     final surf = NothingTheme.surf(dark);
 
-    // QR estático basado en el ID del conductor
-    final qrData = conductorId != null ? 'conductor_$conductorId' : null;
+    // Obtener ID del conductor — múltiples fuentes
+    String? conductorId;
+    String? conductorNombre;
+
+    if (conductor != null) {
+      conductorId    = conductor!['id']?.toString();
+      conductorNombre = '${conductor!['nombre'] ?? ''} ${conductor!['apellido'] ?? ''}'.trim();
+    }
+
+    // Fallback 1: storage local
+    if (conductorId == null || conductorId.isEmpty) {
+      final local = storageService.obtenerObjeto('conductor_data');
+      conductorId     = local?['id']?.toString();
+      conductorNombre = '${local?['nombre'] ?? ''} ${local?['apellido'] ?? ''}'.trim();
+    }
+
+    // Fallback 2: CI guardado como identificador temporal
+    if (conductorId == null || conductorId.isEmpty) {
+      conductorId     = storageService.obtenerCiGuardado()
+                     ?? storageService.obtenerCIBio()
+                     ?? 'temp';
+      conductorNombre = conductorId;
+    }
+
+    final qrData = 'conductor_$conductorId';
 
     return SingleChildScrollView(
       padding: const EdgeInsets.all(20),
@@ -790,81 +966,61 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
             textAlign: TextAlign.center),
         const SizedBox(height: 24),
 
-        // QR estático
-        if (qrData != null) ...[
-          Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(20),
-              boxShadow: [BoxShadow(
-                color: NothingTheme.accentGreen.withOpacity(0.25),
-                blurRadius: 30, spreadRadius: 4,
-              )],
-            ),
-            child: Column(children: [
-              QrImageView(
-                data: qrData,
-                version: QrVersions.auto,
-                size: 220,
-                backgroundColor: Colors.white,
-              ),
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: NothingTheme.accentGreen.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  conductor?['nombre'] != null
-                      ? '${conductor!['nombre']} ${conductor!['apellido'] ?? ''}'.trim().toUpperCase()
-                      : 'CONDUCTOR',
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 10,
-                      fontWeight: FontWeight.w700, letterSpacing: 1.5,
-                      color: NothingTheme.accentGreen),
-                ),
-              ),
-            ]),
+        // QR siempre visible
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            boxShadow: [BoxShadow(
+              color: NothingTheme.accentGreen.withOpacity(0.25),
+              blurRadius: 30, spreadRadius: 4,
+            )],
           ),
-          const SizedBox(height: 20),
+          child: Column(children: [
+            QrImageView(
+              data: qrData,
+              version: QrVersions.auto,
+              size: 220,
+              backgroundColor: Colors.white,
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: NothingTheme.accentGreen.withOpacity(0.1),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Text(
+                (conductorNombre?.isNotEmpty == true
+                    ? conductorNombre! : conductorId).toUpperCase(),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 10,
+                    fontWeight: FontWeight.w700, letterSpacing: 1.5,
+                    color: NothingTheme.accentGreen),
+              ),
+            ),
+          ]),
+        ),
+        const SizedBox(height: 20),
 
-          // Instrucción
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: surf,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: div, width: 0.5),
-            ),
-            child: Row(children: [
-              const Icon(Icons.info_outline, size: 18, color: NothingTheme.accentBlue),
-              const SizedBox(width: 12),
-              Expanded(child: Text(
-                'Este QR es permanente. El pasajero lo escanea con la app y el cobro se procesa automáticamente.',
-                style: TextStyle(fontFamily: 'monospace', fontSize: 10, color: sec),
-              )),
-            ]),
+        // Instrucción
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: surf,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: div, width: 0.5),
           ),
-          const SizedBox(height: 20),
-        ] else ...[
-          // Sin conductor cargado
-          Container(
-            height: 200,
-            decoration: BoxDecoration(
-              color: surf,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: div, width: 0.5),
-            ),
-            child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              Icon(Icons.qr_code_2_outlined, size: 56, color: sec.withOpacity(0.3)),
-              const SizedBox(height: 12),
-              Text('Cargando QR...', style: TextStyle(
-                  fontFamily: 'monospace', fontSize: 11, color: sec)),
-            ]),
-          ),
-          const SizedBox(height: 20),
-        ],
+          child: Row(children: [
+            const Icon(Icons.info_outline, size: 18, color: NothingTheme.accentBlue),
+            const SizedBox(width: 12),
+            Expanded(child: Text(
+              'Este QR es permanente. El pasajero lo escanea con la app y el cobro se procesa automáticamente.',
+              style: TextStyle(fontFamily: 'monospace', fontSize: 10, color: sec),
+            )),
+          ]),
+        ),
+        const SizedBox(height: 20),
 
         // Info tarifa
         NothingCard(
@@ -1320,68 +1476,91 @@ class _PanelConductorScreenState extends State<PanelConductorScreen>
       return NothingTheme.accentOrange;
     }
   }
-
-  // Estilo oscuro para Google Maps
-  static const String _darkMapStyle = '''[
-    {"elementType":"geometry","stylers":[{"color":"#212121"}]},
-    {"elementType":"labels.text.fill","stylers":[{"color":"#757575"}]},
-    {"elementType":"labels.text.stroke","stylers":[{"color":"#212121"}]},
-    {"featureType":"road","elementType":"geometry","stylers":[{"color":"#2c2c2c"}]},
-    {"featureType":"water","elementType":"geometry","stylers":[{"color":"#000000"}]}
-  ]''';
 }
 
 // ─────────────────────────────────────────────
-//  Widgets auxiliares
+//  Widgets privados reutilizables
 // ─────────────────────────────────────────────
 
 class _StatBox extends StatelessWidget {
   final String value, label;
   final IconData icon;
   final Color color;
-  const _StatBox({required this.value, required this.label,
-      required this.icon, required this.color});
+  const _StatBox({
+    required this.value, required this.label,
+    required this.icon,  required this.color,
+  });
   @override
-  Widget build(BuildContext context) => Column(children: [
-    Icon(icon, size: 20, color: color),
-    const SizedBox(height: 6),
-    Text(value, style: TextStyle(fontFamily: 'monospace', fontSize: 13,
-        fontWeight: FontWeight.w900, color: color)),
-    const SizedBox(height: 2),
-    Text(label, style: const TextStyle(fontFamily: 'monospace', fontSize: 8,
-        color: NothingTheme.secondary)),
-  ]);
+  Widget build(BuildContext context) {
+    final dark = themeNotifier.isDark;
+    return Container(
+      width: 90,
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+      decoration: BoxDecoration(
+        color: color.withOpacity(0.08),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withOpacity(0.3), width: 0.5),
+      ),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(icon, size: 18, color: color),
+        const SizedBox(height: 6),
+        Text(value, style: TextStyle(
+            fontFamily: 'monospace', fontSize: 12,
+            fontWeight: FontWeight.w900, color: color),
+            textAlign: TextAlign.center),
+        const SizedBox(height: 2),
+        Text(label, style: TextStyle(
+            fontFamily: 'monospace', fontSize: 8,
+            letterSpacing: 1, color: NothingTheme.sec(dark)),
+            textAlign: TextAlign.center),
+      ]),
+    );
+  }
 }
 
 class _TarifaRow extends StatelessWidget {
   final String tipo;
   final double tarifa;
   final Color color, sec;
-  const _TarifaRow({required this.tipo, required this.tarifa,
-      required this.color, required this.sec});
+  const _TarifaRow({
+    required this.tipo, required this.tarifa,
+    required this.color, required this.sec,
+  });
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 6),
-    child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-      Row(children: [
-        Container(width: 8, height: 8,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
-        const SizedBox(width: 8),
-        Text(tipo, style: TextStyle(fontFamily: 'monospace', fontSize: 11, color: sec)),
-      ]),
-      Text(tarifa == 0 ? 'GRATUITO' : 'Bs ${tarifa.toStringAsFixed(2)}',
-          style: TextStyle(fontFamily: 'monospace', fontSize: 11,
-              fontWeight: FontWeight.w700, color: color)),
-    ]),
-  );
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Row(children: [
+            Container(width: 8, height: 8,
+                decoration: BoxDecoration(
+                    color: color, shape: BoxShape.circle)),
+            const SizedBox(width: 10),
+            Text(tipo, style: TextStyle(
+                fontFamily: 'monospace', fontSize: 11, color: sec)),
+          ]),
+          Text(
+            tarifa == 0 ? 'GRATIS' : 'Bs ${tarifa.toStringAsFixed(2)}',
+            style: TextStyle(
+                fontFamily: 'monospace', fontSize: 11,
+                fontWeight: FontWeight.w700, color: color),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 class _RutaStat extends StatelessWidget {
   final String label, value;
   final IconData icon;
   final Color color;
-  const _RutaStat({required this.label, required this.value,
-      required this.icon, required this.color});
+  const _RutaStat({
+    required this.label, required this.value,
+    required this.icon,  required this.color,
+  });
   @override
   Widget build(BuildContext context) {
     final dark = themeNotifier.isDark;
@@ -1392,14 +1571,19 @@ class _RutaStat extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: color.withOpacity(0.3), width: 0.5),
       ),
-      child: Column(children: [
-        Icon(icon, size: 22, color: color),
-        const SizedBox(height: 8),
-        Text(value, style: TextStyle(fontFamily: 'monospace', fontSize: 16,
-            fontWeight: FontWeight.w900, color: color)),
-        const SizedBox(height: 2),
-        Text(label, style: TextStyle(fontFamily: 'monospace', fontSize: 8,
-            color: NothingTheme.sec(dark))),
+      child: Row(children: [
+        Icon(icon, size: 20, color: color),
+        const SizedBox(width: 10),
+        Expanded(child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: TextStyle(
+              fontFamily: 'monospace', fontSize: 8,
+              letterSpacing: 2, color: NothingTheme.sec(dark))),
+          const SizedBox(height: 2),
+          Text(value, style: TextStyle(
+              fontFamily: 'monospace', fontSize: 13,
+              fontWeight: FontWeight.w700, color: color)),
+        ])),
       ]),
     );
   }
@@ -1407,29 +1591,37 @@ class _RutaStat extends StatelessWidget {
 
 class _Chip extends StatelessWidget {
   final String label, value, current;
-  final ValueChanged<String> onTap;
-  const _Chip({required this.label, required this.value,
-      required this.current, required this.onTap});
+  final void Function(String) onTap;
+  const _Chip({
+    required this.label, required this.value,
+    required this.current, required this.onTap,
+  });
   @override
   Widget build(BuildContext context) {
-    final sel = current == value;
+    final dark     = themeNotifier.isDark;
+    final selected = value == current;
     return GestureDetector(
       onTap: () => onTap(value),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         decoration: BoxDecoration(
-          color: sel ? NothingTheme.accentOrange : Colors.transparent,
+          color: selected
+              ? NothingTheme.accentGreen
+              : NothingTheme.surf(dark),
           borderRadius: BorderRadius.circular(20),
           border: Border.all(
-            color: sel ? NothingTheme.accentOrange
-                : NothingTheme.div(themeNotifier.isDark),
-            width: sel ? 1 : 0.5,
+            color: selected
+                ? NothingTheme.accentGreen
+                : NothingTheme.div(dark),
+            width: 0.5,
           ),
         ),
-        child: Text(label, style: TextStyle(fontFamily: 'monospace', fontSize: 10,
-            fontWeight: sel ? FontWeight.w700 : FontWeight.w400,
-            color: sel ? Colors.black
-                : NothingTheme.prim(themeNotifier.isDark))),
+        child: Text(label, style: TextStyle(
+            fontFamily: 'monospace', fontSize: 10,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1,
+            color: selected ? Colors.black : NothingTheme.sec(dark))),
       ),
     );
   }

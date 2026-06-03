@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:geolocator/geolocator.dart';
 import '../theme/nothing_theme.dart';
 import '../models/usuario_model.dart';
 import '../services/supabase_service.dart';
@@ -9,61 +11,121 @@ import '../utils/helpers.dart';
 class HomeScreen extends StatefulWidget {
   final StorageService? storageService;
   const HomeScreen({this.storageService, super.key});
-  @override State<HomeScreen> createState() => _HomeScreenState();
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
+class _HomeScreenState extends State<HomeScreen>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late SupabaseService _svc;
-  late StorageService  _store;
+  late StorageService _store;
   UsuarioModel? _usuario;
-  bool _cargando   = true;
-  bool _mapaListo  = false;
-  final bool _mapaError  = false;
-
-  GoogleMapController? _mapCtrl;
+  bool _cargando = true;
+  final MapController _mapCtrl = MapController();
   static const LatLng _centro = LatLng(-17.3935, -66.1568);
+  LatLng? _miPos;
+  bool _mapaListo = false;
 
   late AnimationController _pulseCtrl;
-  late Animation<double>   _pulse;
+  late Animation<double> _pulse;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _store = widget.storageService ?? StorageService();
-    _svc   = SupabaseService(_store);
+    _svc = SupabaseService(_store);
     _cargarPerfil();
+    _obtenerUbicacion();
     _pulseCtrl = AnimationController(
         vsync: this, duration: const Duration(milliseconds: 1200))
       ..repeat(reverse: true);
-    _pulse = Tween(begin: 0.95, end: 1.05).animate(
-        CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut));
+    _pulse = Tween(begin: 0.95, end: 1.05)
+        .animate(CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut));
     themeNotifier.addListener(_rebuild);
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pulseCtrl.dispose();
-    _mapCtrl?.dispose();
     themeNotifier.removeListener(_rebuild);
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Refrescar saldo cuando la app vuelve al primer plano
+    if (state == AppLifecycleState.resumed && mounted) {
+      _cargarPerfil();
+    }
+  }
+
   void _rebuild() => setState(() {});
+
+  Future<void> _obtenerUbicacion() async {
+    try {
+      bool svcOk = await Geolocator.isLocationServiceEnabled();
+      if (!svcOk) return;
+      LocationPermission perm = await Geolocator.checkPermission();
+      if (perm == LocationPermission.denied)
+        perm = await Geolocator.requestPermission();
+      if (perm == LocationPermission.denied ||
+          perm == LocationPermission.deniedForever) return;
+      final pos = await Geolocator.getCurrentPosition(
+          desiredAccuracy: LocationAccuracy.high);
+      if (!mounted) return;
+      setState(() => _miPos = LatLng(pos.latitude, pos.longitude));
+      if (_mapaListo) _mapCtrl.move(_miPos!, 15);
+    } catch (_) {}
+  }
 
   Future<void> _cargarPerfil() async {
     setState(() => _cargando = true);
     try {
-      final u = await _svc.obtenerPerfil();
+      // Intentar con sesión Auth primero
+      var u = await _svc.obtenerPerfil();
+
+      // Fallback: buscar directo por CI guardado (funciona sin sesión Auth)
+      if (u == null) {
+        final ciGuardado =
+            _store.obtenerUsuario()?.ci ?? _store.obtenerCiGuardado() ?? '';
+        if (ciGuardado.isNotEmpty) {
+          u = await _svc.obtenerPerfilPorCI(ciGuardado);
+        }
+      }
+
       if (u != null) {
         await _store.guardarUsuario(u);
-        setState(() => _usuario = u);
+        if (mounted) setState(() => _usuario = u);
       } else {
-        setState(() => _usuario = _store.obtenerUsuario());
+        if (mounted) setState(() => _usuario = _store.obtenerUsuario());
       }
     } catch (_) {
-      setState(() => _usuario = _store.obtenerUsuario());
+      if (mounted) setState(() => _usuario = _store.obtenerUsuario());
     } finally {
       if (mounted) setState(() => _cargando = false);
+    }
+  }
+
+  // Método para actualizar solo el saldo sin modificar UsuarioModel
+  // Usamos fromJson y toJson para crear una copia con el nuevo saldo
+  Future<void> _actualizarSaldo(double nuevoSaldo) async {
+    if (_usuario != null) {
+      // Convertir el usuario actual a JSON
+      final usuarioJson = _usuario!.toJson();
+
+      usuarioJson['saldo'] = nuevoSaldo;
+
+      // Crear un nuevo objeto UsuarioModel desde el JSON modificado
+      final usuarioActualizado = UsuarioModel.fromJson(usuarioJson);
+
+      setState(() {
+        _usuario = usuarioActualizado;
+      });
+
+      // Guardar en storage local
+      await _store.guardarUsuario(_usuario!);
     }
   }
 
@@ -72,8 +134,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       context: context,
       builder: (_) => AlertDialog(
         title: const Text('CERRAR SESIÓN',
-            style: TextStyle(fontFamily: 'monospace', fontSize: 13,
-                fontWeight: FontWeight.w700, letterSpacing: 2)),
+            style: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 2)),
         content: const Text('¿Deseas salir?',
             style: TextStyle(fontFamily: 'monospace', fontSize: 12)),
         actions: [
@@ -89,7 +154,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     );
     if (ok == true) {
       await _svc.logout();
-      if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+      if (mounted)
+        Navigator.of(context)
+            .pushNamedAndRemoveUntil('/bienvenida', (route) => false);
     }
   }
 
@@ -103,305 +170,402 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   @override
   Widget build(BuildContext context) {
     final dark = themeNotifier.isDark;
-    final bg   = NothingTheme.bg(dark);
+    final bg = NothingTheme.bg(dark);
     final prim = NothingTheme.prim(dark);
-    final sec  = NothingTheme.sec(dark);
-    final div  = NothingTheme.div(dark);
+    final sec = NothingTheme.sec(dark);
+    final div = NothingTheme.div(dark);
     final surf = NothingTheme.surf(dark);
 
     if (_cargando) {
       return Scaffold(
         backgroundColor: bg,
-        body: Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        body: Center(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
           _GlyphLoader(isDark: dark),
           const SizedBox(height: 20),
-          Text('CARGANDO...', style: TextStyle(
-              fontFamily: 'monospace', fontSize: 9,
-              fontWeight: FontWeight.w700, letterSpacing: 2.5, color: sec)),
+          Text('CARGANDO...',
+              style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 9,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 2.5,
+                  color: sec)),
         ])),
       );
     }
 
-    return Scaffold(
-      backgroundColor: bg,
-      body: Stack(children: [
-
-        // ── Mapa o fondo de respaldo ──
-        _mapaError
-            ? _MapaFallback(dark: dark, bg: bg)
-            : GoogleMap(
-                initialCameraPosition: const CameraPosition(
-                    target: _centro, zoom: 14.5),
-                onMapCreated: (c) {
-                  _mapCtrl = c;
-                  // Esperar al siguiente frame para aplicar estilo
-                  Future.microtask(() async {
-                    try {
-                      await c.setMapStyle(
-                          themeNotifier.isDark ? _darkMapStyle : _lightMapStyle);
-                    } catch (_) {}
-                    if (mounted) setState(() => _mapaListo = true);
-                  });
-                },
-                myLocationEnabled: true,
-                myLocationButtonEnabled: false,
-                zoomControlsEnabled: false,
-                mapToolbarEnabled: false,
-                markers: {
+    return WillPopScope(
+      onWillPop: () async => true,
+      child: Scaffold(
+        backgroundColor: bg,
+        body: Stack(children: [
+          // ── Mapa OpenStreetMap ──
+          FlutterMap(
+            mapController: _mapCtrl,
+            options: MapOptions(
+              initialCenter: _miPos ?? _centro,
+              initialZoom: 15,
+              onMapReady: () {
+                setState(() => _mapaListo = true);
+                if (_miPos != null) _mapCtrl.move(_miPos!, 15);
+              },
+            ),
+            children: [
+              TileLayer(
+                urlTemplate: dark
+                    ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+                    : 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
+                subdomains: const ['a', 'b', 'c', 'd'],
+                userAgentPackageName: 'com.transitapp.app',
+              ),
+              MarkerLayer(markers: [
+                if (_miPos != null)
                   Marker(
-                    markerId: const MarkerId('centro'),
-                    position: _centro,
-                    icon: BitmapDescriptor.defaultMarkerWithHue(
-                        dark
-                            ? BitmapDescriptor.hueAzure
-                            : BitmapDescriptor.hueRed),
+                    point: _miPos!,
+                    width: 48,
+                    height: 48,
+                    child: Stack(alignment: Alignment.center, children: [
+                      Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: NothingTheme.accentBlue.withOpacity(0.2),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: NothingTheme.accentBlue,
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white, width: 2),
+                          boxShadow: [
+                            BoxShadow(
+                                color: NothingTheme.accentBlue.withOpacity(0.5),
+                                blurRadius: 8)
+                          ],
+                        ),
+                      ),
+                    ]),
                   ),
-                },
-              ),
+              ]),
+            ],
+          ),
 
-        // ── Header ──
-        SafeArea(child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-          child: Row(children: [
-            // Avatar → perfil
-            GestureDetector(
-              onTap: () => Navigator.pushNamed(context, '/perfil'),
-              child: Container(
-                width: 42, height: 42,
-                decoration: BoxDecoration(
-                  color: dark ? NothingTheme.cardColor : Colors.white,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: div, width: 0.5),
-                  boxShadow: [BoxShadow(
-                      color: Colors.black.withOpacity(0.2), blurRadius: 8)],
+          // ── Header ──
+          SafeArea(
+              child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(children: [
+              // Avatar → perfil
+              GestureDetector(
+                onTap: () => Navigator.pushNamed(context, '/perfil'),
+                child: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: dark ? NothingTheme.cardColor : Colors.white,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: div, width: 0.5),
+                    boxShadow: [
+                      BoxShadow(
+                          color: Colors.black.withOpacity(0.2), blurRadius: 8)
+                    ],
+                  ),
+                  child: Center(
+                      child: Text(
+                    (_usuario?.nombre.isNotEmpty == true)
+                        ? _usuario!.nombre[0].toUpperCase()
+                        : 'U',
+                    style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 16,
+                        fontWeight: FontWeight.w900,
+                        color: prim),
+                  )),
                 ),
-                child: Center(child: Text(
-                  (_usuario?.nombre.isNotEmpty == true)
-                      ? _usuario!.nombre[0].toUpperCase()
-                      : 'U',
-                  style: TextStyle(fontFamily: 'monospace', fontSize: 16,
-                      fontWeight: FontWeight.w900, color: prim),
-                )),
               ),
-            ),
-            const SizedBox(width: 10),
-            // Barra búsqueda → trufis
-            Expanded(child: GestureDetector(
-              onTap: () => Navigator.pushNamed(context, '/trufis'),
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                    horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: dark
-                      ? NothingTheme.cardColor.withOpacity(0.95)
-                      : Colors.white.withOpacity(0.95),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: div, width: 0.5),
-                  boxShadow: [BoxShadow(
-                      color: Colors.black.withOpacity(0.15), blurRadius: 8)],
+              const SizedBox(width: 10),
+              // Barra búsqueda → trufis
+              Expanded(
+                  child: GestureDetector(
+                onTap: () => Navigator.pushNamed(context, '/trufis'),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: dark
+                        ? NothingTheme.cardColor.withOpacity(0.95)
+                        : Colors.white.withOpacity(0.95),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: div, width: 0.5),
+                    boxShadow: [
+                      BoxShadow(
+                          color: Colors.black.withOpacity(0.15), blurRadius: 8)
+                    ],
+                  ),
+                  child: Row(children: [
+                    const Icon(Icons.directions_bus_outlined,
+                        size: 16, color: NothingTheme.accentGreen),
+                    const SizedBox(width: 8),
+                    Text('Ver trufis en tiempo real',
+                        style: TextStyle(
+                            fontFamily: 'monospace', fontSize: 11, color: sec)),
+                  ]),
                 ),
-                child: Row(children: [
-                  const Icon(Icons.directions_bus_outlined, size: 16, color: NothingTheme.accentGreen),
-                  const SizedBox(width: 8),
-                  Text('Ver trufis en tiempo real',
-                      style: TextStyle(fontFamily: 'monospace',
-                          fontSize: 11, color: sec)),
-                ]),
-              ),
-            )),
-            const SizedBox(width: 10),
-            // Ajustes
-            GestureDetector(
-              onTap: () => Navigator.pushNamed(context, '/ajustes'),
-              child: Container(
-                width: 42, height: 42,
-                decoration: BoxDecoration(
-                  color: dark ? NothingTheme.cardColor : Colors.white,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: div, width: 0.5),
-                  boxShadow: [BoxShadow(
-                      color: Colors.black.withOpacity(0.15), blurRadius: 8)],
+              )),
+              const SizedBox(width: 10),
+              // Ajustes
+              GestureDetector(
+                onTap: () => Navigator.pushNamed(context, '/ajustes'),
+                child: Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: dark ? NothingTheme.cardColor : Colors.white,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: div, width: 0.5),
+                    boxShadow: [
+                      BoxShadow(
+                          color: Colors.black.withOpacity(0.15), blurRadius: 8)
+                    ],
+                  ),
+                  child: Icon(Icons.tune, size: 18, color: prim),
                 ),
-                child: Icon(Icons.tune, size: 18, color: prim),
               ),
-            ),
-          ]),
-        )),
+            ]),
+          )),
 
-        // ── Botón centrar ──
-        if (!_mapaError)
+          // ── Botón centrar ──
           Positioned(
-            right: 16, bottom: 290,
+            right: 16,
+            bottom: 290,
             child: GestureDetector(
-              onTap: () => _mapCtrl?.animateCamera(
-                  CameraUpdate.newCameraPosition(
-                      const CameraPosition(target: _centro, zoom: 15))),
+              onTap: () {
+                final dest = _miPos ?? _centro;
+                if (_mapaListo) _mapCtrl.move(dest, 15);
+              },
               child: Container(
-                width: 44, height: 44,
+                width: 44,
+                height: 44,
                 decoration: BoxDecoration(
                   color: dark ? NothingTheme.cardColor : Colors.white,
                   shape: BoxShape.circle,
                   border: Border.all(color: div, width: 0.5),
-                  boxShadow: [BoxShadow(
-                      color: Colors.black.withOpacity(0.2), blurRadius: 8)],
+                  boxShadow: [
+                    BoxShadow(
+                        color: Colors.black.withOpacity(0.2), blurRadius: 8)
+                  ],
                 ),
                 child: Icon(Icons.my_location, size: 20, color: prim),
               ),
             ),
           ),
 
-        // ── Panel inferior ──
-        Positioned(
-          left: 0, right: 0, bottom: 0,
-          child: Container(
-            decoration: BoxDecoration(
-              color: dark
-                  ? NothingTheme.cardColor.withOpacity(0.97)
-                  : Colors.white.withOpacity(0.97),
-              borderRadius:
-                  const BorderRadius.vertical(top: Radius.circular(24)),
-              border: Border(top: BorderSide(color: div, width: 0.5)),
-              boxShadow: [BoxShadow(
-                  color: Colors.black.withOpacity(0.3),
-                  blurRadius: 24,
-                  offset: const Offset(0, -4))],
-            ),
-            child: SafeArea(top: false, child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
+          // ── Panel inferior ──
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: Container(
+              decoration: BoxDecoration(
+                color: dark
+                    ? NothingTheme.cardColor.withOpacity(0.97)
+                    : Colors.white.withOpacity(0.97),
+                borderRadius:
+                    const BorderRadius.vertical(top: Radius.circular(24)),
+                border: Border(top: BorderSide(color: div, width: 0.5)),
+                boxShadow: [
+                  BoxShadow(
+                      color: Colors.black.withOpacity(0.3),
+                      blurRadius: 24,
+                      offset: const Offset(0, -4))
+                ],
+              ),
+              child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      // Handle
+                      Center(
+                          child: Container(
+                              width: 36,
+                              height: 3,
+                              decoration: BoxDecoration(
+                                  color: div,
+                                  borderRadius: BorderRadius.circular(2)))),
+                      const SizedBox(height: 16),
 
-                // Handle
-                Center(child: Container(
-                    width: 36, height: 3,
-                    decoration: BoxDecoration(
-                        color: div,
-                        borderRadius: BorderRadius.circular(2)))),
-                const SizedBox(height: 16),
-
-                // Saludo + saldo
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                  Column(crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                    Text(_saludo(), style: TextStyle(
-                        fontFamily: 'monospace', fontSize: 9,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 2.5, color: sec)),
-                    Text(_usuario?.nombre ?? 'Usuario', style: TextStyle(
-                        fontFamily: 'monospace', fontSize: 20,
-                        fontWeight: FontWeight.w900, color: prim)),
-                    const SizedBox(height: 4),
-                    NothingBadge(
-                        label: (_usuario?.tipoUsuario ?? 'general')
-                            .toUpperCase(),
-                        color: NothingTheme.accentGreen),
-                  ]),
-                  // Saldo
-                  AnimatedBuilder(
-                      animation: _pulse,
-                      builder: (_, __) => Transform.scale(
-                        scale: (_usuario != null && _usuario!.saldo < 5)
-                            ? _pulse.value : 1.0,
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 16, vertical: 12),
-                          decoration: BoxDecoration(
-                            color: surf,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: (_usuario != null && _usuario!.saldo < 5)
-                                  ? NothingTheme.error.withOpacity(0.6)
-                                  : NothingTheme.accentGreen.withOpacity(0.4),
-                              width: 0.5),
-                          ),
-                          child: Column(children: [
-                            Text('SALDO', style: TextStyle(
-                                fontFamily: 'monospace', fontSize: 8,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: 2, color: sec)),
-                            Text(
-                                FormateoHelper.formatearMoneda(
-                                    _usuario?.saldo ?? 0),
-                                style: const TextStyle(
-                                    fontFamily: 'monospace', fontSize: 18,
-                                    fontWeight: FontWeight.w900,
-                                    color: NothingTheme.accentGreen)),
+                      // Saludo + saldo
+                      Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(_saludo(),
+                                      style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 9,
+                                          fontWeight: FontWeight.w700,
+                                          letterSpacing: 2.5,
+                                          color: sec)),
+                                  Text(_usuario?.nombre ?? 'Usuario',
+                                      style: TextStyle(
+                                          fontFamily: 'monospace',
+                                          fontSize: 20,
+                                          fontWeight: FontWeight.w900,
+                                          color: prim)),
+                                  const SizedBox(height: 4),
+                                  NothingBadge(
+                                      label:
+                                          (_usuario?.tipoUsuario ?? 'general')
+                                              .toUpperCase(),
+                                      color: NothingTheme.accentGreen),
+                                ]),
+                            // Saldo
+                            AnimatedBuilder(
+                                animation: _pulse,
+                                builder: (_, __) => Transform.scale(
+                                      scale: (_usuario != null &&
+                                              _usuario!.saldo < 5)
+                                          ? _pulse.value
+                                          : 1.0,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 16, vertical: 12),
+                                        decoration: BoxDecoration(
+                                          color: surf,
+                                          borderRadius:
+                                              BorderRadius.circular(14),
+                                          border: Border.all(
+                                              color: (_usuario != null &&
+                                                      _usuario!.saldo < 5)
+                                                  ? NothingTheme.error
+                                                      .withOpacity(0.6)
+                                                  : NothingTheme.accentGreen
+                                                      .withOpacity(0.4),
+                                              width: 0.5),
+                                        ),
+                                        child: Column(children: [
+                                          Text('SALDO',
+                                              style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 8,
+                                                  fontWeight: FontWeight.w700,
+                                                  letterSpacing: 2,
+                                                  color: sec)),
+                                          Text(
+                                              FormateoHelper.formatearMoneda(
+                                                  _usuario?.saldo ?? 0),
+                                              style: const TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  fontSize: 18,
+                                                  fontWeight: FontWeight.w900,
+                                                  color: NothingTheme
+                                                      .accentGreen)),
+                                        ]),
+                                      ),
+                                    )),
                           ]),
-                        ),
-                      )),
-                ]),
 
-                const SizedBox(height: 16),
-                _GlyphDivider(isDark: dark),
-                const SizedBox(height: 16),
+                      const SizedBox(height: 16),
+                      _GlyphDivider(isDark: dark),
+                      const SizedBox(height: 16),
 
-                // Acciones rápidas
-                Row(mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                  _QuickBtn(icon: Icons.qr_code_scanner,  label: 'PAGAR',
-                      isDark: dark,
-                      onTap: () => Navigator.pushNamed(context, '/generar-qr')),
-                  _QuickBtn(icon: Icons.credit_card_outlined, label: 'RECARGAR',
-                      isDark: dark,
-                      onTap: () => Navigator.pushNamed(context, '/recarga')),
-                  _QuickBtn(icon: Icons.directions_bus_outlined, label: 'TRUFIS',
-                      isDark: dark,
-                      onTap: () => Navigator.pushNamed(context, '/trufis')),
-                  _QuickBtn(icon: Icons.history_outlined,     label: 'VIAJES',
-                      isDark: dark,
-                      onTap: () => Navigator.pushNamed(context, '/viajes')),
-                  _QuickBtn(icon: Icons.settings_outlined,    label: 'AJUSTES',
-                      isDark: dark,
-                      onTap: () => Navigator.pushNamed(context, '/ajustes')),
-                ]),
+                      // Acciones rápidas
+                      Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _QuickBtn(
+                                icon: Icons.qr_code_scanner,
+                                label: 'PAGAR',
+                                isDark: dark,
+                                onTap: () async {
+                                  await Navigator.pushNamed(
+                                      context, '/generar-qr');
+                                  if (mounted) _cargarPerfil();
+                                }),
+                            _QuickBtn(
+                                icon: Icons.credit_card_outlined,
+                                label: 'RECARGAR',
+                                isDark: dark,
+                                onTap: () async {
+                                  // Navegar a RecargaScreen y esperar el resultado
+                                  final resultado = await Navigator.pushNamed(
+                                      context, '/recarga');
 
-                const SizedBox(height: 12),
-                Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-                  GestureDetector(
-                      onTap: _cerrarSesion,
-                      child: Row(children: [
-                        Icon(Icons.logout, size: 12, color: sec),
-                        const SizedBox(width: 4),
-                        Text('SALIR', style: TextStyle(
-                            fontFamily: 'monospace', fontSize: 9,
-                            letterSpacing: 2, color: sec)),
-                      ])),
-                ]),
-              ]),
-            )),
+                                  // Si la recarga devolvió un nuevo saldo (double)
+                                  if (resultado != null &&
+                                      resultado is double) {
+                                    await _actualizarSaldo(resultado);
+
+                                    // Mostrar mensaje de éxito
+                                    if (mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(
+                                          content: Text(
+                                              '✓ Saldo actualizado: Bs. ${resultado.toStringAsFixed(2)}'),
+                                          backgroundColor: NothingTheme.success,
+                                          duration: const Duration(seconds: 2),
+                                        ),
+                                      );
+                                    }
+                                  }
+                                  // Si no devolvió saldo, recargar todo el perfil como fallback
+                                  else if (mounted) {
+                                    await _cargarPerfil();
+                                  }
+                                }),
+                            _QuickBtn(
+                                icon: Icons.directions_bus_outlined,
+                                label: 'TRUFIS',
+                                isDark: dark,
+                                onTap: () =>
+                                    Navigator.pushNamed(context, '/trufis')),
+                            _QuickBtn(
+                                icon: Icons.history_outlined,
+                                label: 'VIAJES',
+                                isDark: dark,
+                                onTap: () =>
+                                    Navigator.pushNamed(context, '/viajes')),
+                            _QuickBtn(
+                                icon: Icons.settings_outlined,
+                                label: 'AJUSTES',
+                                isDark: dark,
+                                onTap: () =>
+                                    Navigator.pushNamed(context, '/ajustes')),
+                          ]),
+
+                      const SizedBox(height: 12),
+                      Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                        GestureDetector(
+                            onTap: _cerrarSesion,
+                            child: Row(children: [
+                              Icon(Icons.logout, size: 12, color: sec),
+                              const SizedBox(width: 4),
+                              Text('SALIR',
+                                  style: TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 9,
+                                      letterSpacing: 2,
+                                      color: sec)),
+                            ])),
+                      ]),
+                    ]),
+                  )),
+            ),
           ),
-        ),
-      ]),
-    );
+        ]),
+      ), // Scaffold
+    ); // WillPopScope
   }
 }
 
-// ── Fallback cuando el mapa no carga (API key issue) ──
-class _MapaFallback extends StatelessWidget {
-  final bool dark;
-  final Color bg;
-  const _MapaFallback({required this.dark, required this.bg});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      color: bg,
-      child: Center(child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.map_outlined, size: 48,
-              color: NothingTheme.sec(dark).withOpacity(0.3)),
-          const SizedBox(height: 12),
-          Text('MAPA NO DISPONIBLE', style: TextStyle(
-              fontFamily: 'monospace', fontSize: 10,
-              letterSpacing: 2, color: NothingTheme.sec(dark))),
-        ],
-      )),
-    );
-  }
-}
-
-// ── Widgets privados ──
+// ── Widgets privados (QuickBtn, GlyphDivider, GlyphLoader permanecen igual) ──
 
 class _QuickBtn extends StatelessWidget {
   final IconData icon;
@@ -409,8 +573,10 @@ class _QuickBtn extends StatelessWidget {
   final bool isDark;
   final VoidCallback onTap;
   const _QuickBtn(
-      {required this.icon, required this.label,
-       required this.isDark, required this.onTap});
+      {required this.icon,
+      required this.label,
+      required this.isDark,
+      required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -418,19 +584,22 @@ class _QuickBtn extends StatelessWidget {
         onTap: onTap,
         child: Column(children: [
           Container(
-            width: 54, height: 54,
-            decoration: BoxDecoration(
-              color: NothingTheme.surf(isDark),
-              borderRadius: BorderRadius.circular(14),
-              border:
-                  Border.all(color: NothingTheme.div(isDark), width: 0.5),
-            ),
-            child: Icon(icon, size: 22, color: NothingTheme.prim(isDark))),
+              width: 54,
+              height: 54,
+              decoration: BoxDecoration(
+                color: NothingTheme.surf(isDark),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: NothingTheme.div(isDark), width: 0.5),
+              ),
+              child: Icon(icon, size: 22, color: NothingTheme.prim(isDark))),
           const SizedBox(height: 5),
-          Text(label, style: TextStyle(
-              fontFamily: 'monospace', fontSize: 8,
-              fontWeight: FontWeight.w700, letterSpacing: 1.5,
-              color: NothingTheme.sec(isDark))),
+          Text(label,
+              style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 8,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.5,
+                  color: NothingTheme.sec(isDark))),
         ]));
   }
 }
@@ -450,7 +619,8 @@ class _GlyphDivider extends StatelessWidget {
               children: List.generate(
                   3,
                   (i) => Container(
-                        width: 4, height: 4,
+                        width: 4,
+                        height: 4,
                         margin: const EdgeInsets.symmetric(horizontal: 2),
                         decoration: BoxDecoration(
                             shape: BoxShape.circle,
@@ -478,11 +648,17 @@ class _GlyphLoaderState extends State<_GlyphLoader>
         vsync: this, duration: const Duration(milliseconds: 1000))
       ..repeat();
   }
+
   @override
-  void dispose() { _c.dispose(); super.dispose(); }
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) => SizedBox(
-      width: 48, height: 48,
+      width: 48,
+      height: 48,
       child: AnimatedBuilder(
           animation: _c,
           builder: (_, __) => CustomPaint(
@@ -510,26 +686,7 @@ class _GlyphLoaderPainter extends CustomPainter {
     canvas.drawArc(r, 0, 6.28, false, p2);
     canvas.drawArc(r, -1.57, progress * 6.28, false, p1);
   }
+
   @override
   bool shouldRepaint(_GlyphLoaderPainter o) => o.progress != progress;
 }
-
-// ── Estilos de mapa (JSON compacto en una sola línea para evitar errores de parsing) ──
-const String _darkMapStyle =
-    '[{"elementType":"geometry","stylers":[{"color":"#0a0a0a"}]},'
-    '{"elementType":"labels.text.stroke","stylers":[{"color":"#000000"}]},'
-    '{"elementType":"labels.text.fill","stylers":[{"color":"#444444"}]},'
-    '{"featureType":"road","elementType":"geometry","stylers":[{"color":"#1a1a1a"}]},'
-    '{"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#222222"}]},'
-    '{"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#222222"}]},'
-    '{"featureType":"water","elementType":"geometry","stylers":[{"color":"#0d0d0d"}]},'
-    '{"featureType":"poi","elementType":"labels","stylers":[{"visibility":"off"}]},'
-    '{"featureType":"transit","stylers":[{"visibility":"off"}]}]';
-
-const String _lightMapStyle =
-    '[{"featureType":"poi","elementType":"labels","stylers":[{"visibility":"off"}]},'
-    '{"featureType":"transit","stylers":[{"visibility":"off"}]},'
-    '{"featureType":"road","elementType":"geometry","stylers":[{"color":"#f5f5f5"}]},'
-    '{"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#e0e0e0"}]},'
-    '{"elementType":"geometry","stylers":[{"color":"#f8f8f8"}]},'
-    '{"featureType":"water","elementType":"geometry","stylers":[{"color":"#d0d0d0"}]}]';

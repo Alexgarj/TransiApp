@@ -13,7 +13,6 @@ class _AjustesScreenState extends State<AjustesScreen> {
   bool _notifSaldo    = true;
   bool _notifPromos   = false;
 
-  // Biometría
   bool _bioDisponible  = false;
   bool _bioActivada    = false;
   final _localAuth     = LocalAuthentication();
@@ -24,11 +23,23 @@ class _AjustesScreenState extends State<AjustesScreen> {
     super.initState();
     _store = StorageService();
     themeNotifier.addListener(_rebuild);
-    _cargarEstadoBio();
+    _cargarPreferencias();
+  }
+
+  Future<void> _cargarPreferencias() async {
+    setState(() {
+      _notifViajes = _store.obtenerPreferencia('notif_viajes') != 'false';
+      _notifSaldo  = _store.obtenerPreferencia('notif_saldo')  != 'false';
+      _notifPromos = _store.obtenerPreferencia('notif_promos') == 'true';
+    });
+    await _cargarEstadoBio();
+  }
+
+  Future<void> _setNotif(String key, bool value) async {
+    await _store.guardarPreferencia(key, value.toString());
   }
 
   Future<void> _cargarEstadoBio() async {
-    await _store.init();
     try {
       final disp   = await _localAuth.canCheckBiometrics;
       final tipos  = await _localAuth.getAvailableBiometrics();
@@ -138,13 +149,22 @@ class _AjustesScreenState extends State<AjustesScreen> {
         const SizedBox(height:12),
         NothingCard(child:Column(children:[
           _SwitchRow(label:'Viajes', sublabel:'Alertas de validación QR',
-            value:_notifViajes, isDark:dark, onChanged:(v)=>setState(()=>_notifViajes=v)),
+            value:_notifViajes, isDark:dark, onChanged:(v) {
+              setState(()=>_notifViajes=v);
+              _setNotif('notif_viajes', v);
+            }),
           Divider(color:div,height:1),
           _SwitchRow(label:'Saldo bajo', sublabel:'Cuando sea menor a Bs 5',
-            value:_notifSaldo, isDark:dark, onChanged:(v)=>setState(()=>_notifSaldo=v)),
+            value:_notifSaldo, isDark:dark, onChanged:(v) {
+              setState(()=>_notifSaldo=v);
+              _setNotif('notif_saldo', v);
+            }),
           Divider(color:div,height:1),
           _SwitchRow(label:'Promociones', sublabel:'Ofertas y descuentos',
-            value:_notifPromos, isDark:dark, onChanged:(v)=>setState(()=>_notifPromos=v)),
+            value:_notifPromos, isDark:dark, onChanged:(v) {
+              setState(()=>_notifPromos=v);
+              _setNotif('notif_promos', v);
+            }),
         ])),
 
         const SizedBox(height:24),

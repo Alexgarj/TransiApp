@@ -9,17 +9,12 @@ class AjustesConductorScreen extends StatefulWidget {
 }
 
 class _AjustesConductorScreenState extends State<AjustesConductorScreen> {
-  // Notificaciones
   bool _notifViajes    = true;
   bool _notifPagos     = true;
   bool _notifContrato  = true;
   bool _notifAlerts    = false;
-
-  // GPS
   bool _gpsAutoStart   = false;
   bool _gpsBackground  = true;
-
-  // Biometría
   bool _bioDisponible  = false;
   bool _bioActivada    = false;
   final _localAuth     = LocalAuthentication();
@@ -30,14 +25,28 @@ class _AjustesConductorScreenState extends State<AjustesConductorScreen> {
     super.initState();
     _store = StorageService();
     themeNotifier.addListener(_rebuild);
-    _cargarEstadoBio();
+    _cargarPreferencias();
   }
+
+  Future<void> _cargarPreferencias() async {
+    setState(() {
+      _notifViajes   = _store.obtenerPreferencia('cond_notif_viajes')   != 'false';
+      _notifPagos    = _store.obtenerPreferencia('cond_notif_pagos')    != 'false';
+      _notifContrato = _store.obtenerPreferencia('cond_notif_contrato') != 'false';
+      _notifAlerts   = _store.obtenerPreferencia('cond_notif_alerts')   == 'true';
+      _gpsAutoStart  = _store.obtenerPreferencia('cond_gps_auto')       == 'true';
+      _gpsBackground = _store.obtenerPreferencia('cond_gps_bg')         != 'false';
+    });
+    await _cargarEstadoBio();
+  }
+
+  Future<void> _setPref(String key, bool value) async =>
+      _store.guardarPreferencia(key, value.toString());
 
   @override void dispose() { themeNotifier.removeListener(_rebuild); super.dispose(); }
   void _rebuild() => setState(() {});
 
   Future<void> _cargarEstadoBio() async {
-    await _store.init();
     try {
       final disp  = await _localAuth.canCheckBiometrics;
       final tipos = await _localAuth.getAvailableBiometrics();
@@ -169,19 +178,19 @@ class _AjustesConductorScreenState extends State<AjustesConductorScreen> {
         NothingCard(child: Column(children: [
           _SwitchRow(label: 'Nuevos viajes', sublabel: 'Cuando un pasajero escanea tu QR',
               value: _notifViajes, isDark: dark,
-              onChanged: (v) => setState(() => _notifViajes = v)),
+              onChanged: (v) { setState(() => _notifViajes = v); _setPref('cond_notif_viajes', v); }),
           Divider(color: div, height: 1),
           _SwitchRow(label: 'Pagos acreditados', sublabel: 'Comisiones confirmadas',
               value: _notifPagos, isDark: dark,
-              onChanged: (v) => setState(() => _notifPagos = v)),
+              onChanged: (v) { setState(() => _notifPagos = v); _setPref('cond_notif_pagos', v); }),
           Divider(color: div, height: 1),
           _SwitchRow(label: 'Contrato', sublabel: 'Cambios de estado del contrato',
               value: _notifContrato, isDark: dark,
-              onChanged: (v) => setState(() => _notifContrato = v)),
+              onChanged: (v) { setState(() => _notifContrato = v); _setPref('cond_notif_contrato', v); }),
           Divider(color: div, height: 1),
           _SwitchRow(label: 'Alertas de ruta', sublabel: 'Desvíos y cierres de vía',
               value: _notifAlerts, isDark: dark,
-              onChanged: (v) => setState(() => _notifAlerts = v)),
+              onChanged: (v) { setState(() => _notifAlerts = v); _setPref('cond_notif_alerts', v); }),
         ])),
 
         const SizedBox(height: 24),
@@ -198,7 +207,7 @@ class _AjustesConductorScreenState extends State<AjustesConductorScreen> {
             value: _gpsAutoStart, isDark: dark,
             icon: Icons.gps_fixed,
             iconColor: _gpsAutoStart ? NothingTheme.accentBlue : null,
-            onChanged: (v) => setState(() => _gpsAutoStart = v),
+            onChanged: (v) { setState(() => _gpsAutoStart = v); _setPref('cond_gps_auto', v); },
           ),
           Divider(color: div, height: 1),
           _SwitchRow(
@@ -207,7 +216,7 @@ class _AjustesConductorScreenState extends State<AjustesConductorScreen> {
             value: _gpsBackground, isDark: dark,
             icon: Icons.location_on,
             iconColor: _gpsBackground ? NothingTheme.accentGreen : null,
-            onChanged: (v) => setState(() => _gpsBackground = v),
+            onChanged: (v) { setState(() => _gpsBackground = v); _setPref('cond_gps_bg', v); },
           ),
         ])),
 

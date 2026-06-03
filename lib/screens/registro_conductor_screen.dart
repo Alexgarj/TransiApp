@@ -1,12 +1,14 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../services/supabase_service.dart';
 import '../services/storage_service.dart';
+import '../services/didit_service.dart';
 import '../theme/nothing_theme.dart';
 
 class RegistroConductorScreen extends StatefulWidget {
@@ -47,6 +49,10 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
     {'id': 1, 'nombre': 'Cercado de Cochabamba'},
   ];
 
+  // ── Línea / Ruta ──
+  int? rutaSeleccionada;
+  List<Map<String, dynamic>> rutas = [];
+
   // ── Fotos ──
   File? _fotoCIAnverso;
   File? _fotoCIReverso;
@@ -66,7 +72,7 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
     super.initState();
     storageService  = StorageService();
     supabaseService = SupabaseService(storageService);
-    _cargarZonas();
+    storageService.init().then((_) => _cargarZonas());
   }
 
   Future<void> _cargarZonas() async {
@@ -77,6 +83,17 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
         zonaSeleccionada = lista.first['id'] as int;
       });
     }
+    // Cargar rutas disponibles
+    await _cargarRutas();
+  }
+
+  Future<void> _cargarRutas() async {
+    try {
+      final lista = await supabaseService.obtenerRutasDisponibles();
+      if (lista.isNotEmpty && mounted) {
+        setState(() { rutas = lista; });
+      }
+    } catch (_) {}
   }
 
   @override
@@ -261,6 +278,82 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
   // ──────────────────────────────────────────────────────
 
   Future<Map<String, dynamic>> _validarCI(File archivo) async {
+    // 1. Didit API (OCR oficial)
+    try {
+      final r = await DiditService.verificarCI(anverso: archivo, vendorData: 'conductor-registro');
+      if (r.error != null && !r.valido) {
+        return {'valido': false, 'ci': '', 'nombre': '', 'apellido': '', 'fecha': '', 'razon': r.error};
+      }
+      if (r.valido && (r.ci.isNotEmpty || r.nombre.isNotEmpty)) {
+        return {'valido': true, 'ci': r.ci, 'nombre': r.nombre,
+                'apellido': r.apellido, 'fecha': r.fechaFormateada};
+      }
+      if (!r.valido && r.warnings.isNotEmpty) {
+        return {'valido': false, 'ci': '', 'nombre': '', 'apellido': '', 'fecha': '',
+                'razon': r.warnings.first.mensajeUsuario};
+      }
+    } catch (_) {}
+    // 2. Claude API fallback
+    try {
+      final resultado = await _validarConClaudeCI(archivo);
+      if (resultado != null) return resultado;
+    } catch (_) {}
+    // 3. MLKit fallback
+    return await _validarCIConMLKit(archivo);
+  }
+
+  Future<Map<String, dynamic>?> _validarConClaudeCI(File archivo) async {
+    final bytes = await archivo.readAsBytes();
+    final b64   = base64Encode(bytes);
+    const prompt = '''
+Analiza esta imagen. Es el ANVERSO de una Cédula de Identidad boliviana.
+El anverso tiene: escudo boliviano, "ESTADO PLURINACIONAL DE BOLIVIA",
+campos NOMBRES, APELLIDOS, N° cédula (7-8 dígitos), FECHA DE NACIMIENTO.
+Si es el reverso (líneas MRZ, I<BOL, sin foto) responde con valido:false.
+Responde SOLO con JSON sin markdown:
+{"valido":true,"ci":"1234567","nombre":"Juan","apellido":"Garcia","fecha":"22/03/1990"}
+Si no es un CI boliviano válido: {"valido":false,"razon":"motivo"}
+''';
+    final response = await http.post(
+      Uri.parse('https://api.anthropic.com/v1/messages'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'model': 'claude-sonnet-4-20250514',
+        'max_tokens': 300,
+        'messages': [{
+          'role': 'user',
+          'content': [
+            {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': b64}},
+            {'type': 'text', 'text': prompt},
+          ],
+        }],
+      }),
+    ).timeout(const Duration(seconds: 25));
+
+    if (response.statusCode != 200) return null;
+    final data = jsonDecode(response.body);
+    final text = (data['content'] as List?)
+        ?.whereType<Map>()
+        .firstWhere((b) => b['type'] == 'text', orElse: () => {})['text']
+        ?.toString() ?? '';
+    if (text.isEmpty) return null;
+    try {
+      final parsed = jsonDecode(text.replaceAll(RegExp(r'```json|```'), '').trim())
+          as Map<String, dynamic>;
+      if (parsed['valido'] == false || parsed['valido'] == 'false') {
+        return {'valido': false, 'ci': '', 'nombre': '', 'apellido': '', 'fecha': ''};
+      }
+      return {
+        'valido': true,
+        'ci':       parsed['ci']?.toString() ?? '',
+        'nombre':   parsed['nombre']?.toString() ?? '',
+        'apellido': parsed['apellido']?.toString() ?? '',
+        'fecha':    parsed['fecha']?.toString() ?? '',
+      };
+    } catch (_) { return null; }
+  }
+
+  Future<Map<String, dynamic>> _validarCIConMLKit(File archivo) async {
     final texto = await _ocr(archivo);
     if (texto == null || texto.trim().length < 20) {
       return {'valido': false, 'ci': '', 'nombre': '', 'apellido': '', 'fecha': ''};
@@ -277,32 +370,31 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
 
     if (score < 2) return {'valido': false, 'ci': '', 'nombre': '', 'apellido': '', 'fecha': ''};
 
-    return {
-      'valido': true,
-      ..._parsearCI(texto),
-    };
+    return {'valido': true, ..._parsearCI(texto)};
   }
 
   Future<Map<String, dynamic>> _validarLicencia(File archivo) async {
+    // 1. Didit API
+    try {
+      final r = await DiditService.verificarLicencia(foto: archivo, vendorData: 'conductor-licencia');
+      if (r.valido) {
+        return {'valido': true, 'numero': r.numeroLicencia ?? ''};
+      }
+    } catch (_) {}
+    // 2. Fallback MLKit
     final texto = await _ocr(archivo);
     if (texto == null || texto.trim().length < 15) {
       return {'valido': false, 'numero': ''};
     }
     final upper = texto.toUpperCase();
-    // Palabras que aparecen en licencias bolivianas
     final indicadores = [
       'LICENCIA', 'CONDUCIR', 'TRANSITO', 'TRÁNSITO', 'DRIVER',
       'TRANSPORTE', 'POLICIAL', 'BOLIVIA', 'CATEGORIA', 'CATEGORÍA',
     ];
     final tieneIndicador = indicadores.any((p) => upper.contains(p));
-    // Número de licencia: letras + guión + números
     final mNum = RegExp(r'[A-Z]{2,4}[\-\s]?\d{4,8}').firstMatch(texto);
     final tieneNumero = mNum != null || RegExp(r'\b\d{5,10}\b').hasMatch(texto);
-
-    if (!tieneIndicador && !tieneNumero) {
-      return {'valido': false, 'numero': ''};
-    }
-
+    if (!tieneIndicador && !tieneNumero) return {'valido': false, 'numero': ''};
     String numero = '';
     if (mNum != null) {
       numero = mNum.group(0)!.replaceAll(' ', '-');
@@ -310,7 +402,6 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
       final m = RegExp(r'\b(\d{5,10})\b').firstMatch(texto);
       if (m != null) numero = m.group(1)!;
     }
-
     return {'valido': true, 'numero': numero};
   }
 
@@ -497,6 +588,7 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
         numeroBus: numeroBusController.text.trim(),
         placa: placaController.text.trim(),
         zonaId: zonaSeleccionada,
+        rutaId: rutaSeleccionada,
         fotoCIUrl: urlCIAnverso,
         fotoLicenciaUrl: urlLicencia,
         fotoPlacaUrl: urlPlaca,
@@ -506,6 +598,13 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
       if (resultado['exito'] == true) {
         await storageService.marcarLanzamiento();
         await storageService.marcarCuentaRegistrada('conductor');
+        // Guardar datos del conductor localmente para que perfil y QR funcionen
+        if (resultado['conductor'] != null) {
+          await storageService.guardarObjeto('conductor_data', resultado['conductor']);
+          await storageService.guardarTipoSesion('conductor');
+          final ci = resultado['conductor']['ci']?.toString();
+          if (ci != null) await storageService.guardar('usuario_ci', ci);
+        }
         if (mounted) await _mostrarConductorRegistrado();
         if (mounted) Navigator.of(context).pushReplacementNamed('/onboarding');
       } else {
@@ -562,11 +661,11 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
               color: NothingTheme.accentOrange.withOpacity(0.08),
               borderRadius: BorderRadius.circular(8),
             ),
-            child: Row(children: [
-              const Icon(Icons.info_outline, size: 14, color: NothingTheme.accentOrange),
-              const SizedBox(width: 8),
+            child: const Row(children: [
+              Icon(Icons.info_outline, size: 14, color: NothingTheme.accentOrange),
+              SizedBox(width: 8),
               Expanded(child: Text('Mientras tanto puedes registrarte como pasajero.',
-                  style: const TextStyle(fontFamily: 'monospace', fontSize: 10,
+                  style: TextStyle(fontFamily: 'monospace', fontSize: 10,
                       color: NothingTheme.accentOrange))),
             ]),
           ),
@@ -590,6 +689,11 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
         ]),
       ),
     );
+  }
+
+  Color _hexColor(String hex) {
+    try { return Color(int.parse(hex.replaceAll('#', '0xFF'))); }
+    catch (_) { return NothingTheme.accentOrange; }
   }
 
   void _mostrarError(String mensaje) {
@@ -997,6 +1101,104 @@ class _RegistroConductorScreenState extends State<RegistroConductorScreen> {
                           ),
                         ),
                       ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+
+                  // Línea / Ruta
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('LÍNEA DE TRUFI', style: NothingTheme.label),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Selecciona la línea en la que quieres trabajar',
+                        style: NothingTheme.body.copyWith(
+                            fontSize: 11, color: NothingTheme.secondary),
+                      ),
+                      const SizedBox(height: 8),
+                      if (rutas.isEmpty)
+                        Container(
+                          padding: const EdgeInsets.all(16),
+                          decoration: BoxDecoration(
+                            color: NothingTheme.surface,
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: NothingTheme.divider, width: 0.5),
+                          ),
+                          child: Row(children: [
+                            const SizedBox(width: 12, height: 12,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 1.5,
+                                    color: NothingTheme.accentOrange)),
+                            const SizedBox(width: 10),
+                            Text('Cargando líneas disponibles...',
+                                style: NothingTheme.body.copyWith(
+                                    fontSize: 12, color: NothingTheme.secondary)),
+                          ]),
+                        )
+                      else
+                        Column(
+                          children: rutas.map((r) {
+                            final id     = r['id'] as int;
+                            final codigo = r['codigo']?.toString() ?? '?';
+                            final nombre = r['nombre']?.toString() ?? '';
+                            final origen = r['origen']?.toString() ?? '';
+                            final destino= r['destino']?.toString() ?? '';
+                            final color  = _hexColor(r['color_hex']?.toString() ?? '#6B46C1');
+                            final sel    = rutaSeleccionada == id;
+
+                            return GestureDetector(
+                              onTap: () => setState(() => rutaSeleccionada = id),
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                margin: const EdgeInsets.only(bottom: 8),
+                                padding: const EdgeInsets.all(14),
+                                decoration: BoxDecoration(
+                                  color: sel
+                                      ? color.withOpacity(0.1)
+                                      : NothingTheme.surface,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(
+                                      color: sel ? color : NothingTheme.divider,
+                                      width: sel ? 1.5 : 0.5),
+                                ),
+                                child: Row(children: [
+                                  Container(
+                                    width: 38, height: 38,
+                                    decoration: BoxDecoration(
+                                      color: color.withOpacity(0.15),
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Center(
+                                      child: Text(codigo,
+                                          style: TextStyle(
+                                              fontFamily: 'monospace',
+                                              fontSize: 10,
+                                              fontWeight: FontWeight.w800,
+                                              color: color)),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 12),
+                                  Expanded(child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(nombre, style: NothingTheme.body.copyWith(
+                                          fontWeight: FontWeight.w700,
+                                          color: NothingTheme.primary)),
+                                      const SizedBox(height: 3),
+                                      Text('$origen → $destino',
+                                          style: NothingTheme.body.copyWith(
+                                              fontSize: 11,
+                                              color: NothingTheme.secondary)),
+                                    ],
+                                  )),
+                                  if (sel)
+                                    Icon(Icons.check_circle, color: color, size: 18),
+                                ]),
+                              ),
+                            );
+                          }).toList(),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 24),

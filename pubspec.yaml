@@ -10,15 +10,16 @@ dependencies:
   flutter:
     sdk: flutter
 
+
   # UI
   cupertino_icons: ^1.0.8
 
   # Supabase — backend completo
   supabase_flutter: ^2.3.0
 
-  # Google Maps
-  google_maps_flutter: ^2.6.0
+  flutter_map: ^7.0.0
 
+  latlong2: ^0.9.1
   # QR — generación
   qr_flutter: ^4.1.0
 
@@ -52,6 +53,9 @@ dependencies:
 
   # Biometría (huella dactilar)
   local_auth: ^2.1.8
+
+  # Mantener pantalla encendida
+  wakelock_plus: ^1.1.0
 
 dev_dependencies:
   flutter_test:

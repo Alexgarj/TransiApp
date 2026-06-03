@@ -24,7 +24,7 @@ class _PanelAdminContratosScreenState extends State<PanelAdminContratosScreen> {
     super.initState();
     storageService = StorageService();
     supabaseService = SupabaseService(storageService);
-    _cargarContratos();
+    storageService.init().then((_) => _cargarContratos());
   }
 
   Future<void> _cargarContratos() async {

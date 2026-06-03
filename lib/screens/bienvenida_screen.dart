@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:local_auth/local_auth.dart';
 import '../theme/nothing_theme.dart';
@@ -24,18 +25,20 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
     with SingleTickerProviderStateMixin {
 
   final _localAuth = LocalAuthentication();
-  bool _bioDisponible  = false;
-  bool _bioConfigurada = false;
+  bool _bioDisponible       = false;
+  bool _bioConfigurada      = false;
+  bool _tieneSesionGuardada = false;
   bool _cargando       = false;
   bool _mostrarPin     = false;
   bool _ocultarPin     = true;
   final _pinCtrl = TextEditingController();
+  final _ciCtrl  = TextEditingController();
+  bool  _mostrarCi = false;
 
   UsuarioModel? _usuario;
 
   late AnimationController _pulseCtrl;
   late Animation<double>   _pulseAnim;
-  late Animation<double>   _fadeAnim;
 
   @override
   void initState() {
@@ -45,7 +48,6 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
       ..repeat(reverse: true);
     _pulseAnim = Tween(begin: 0.90, end: 1.0).animate(
         CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeInOut));
-    _fadeAnim  = CurvedAnimation(parent: _pulseCtrl, curve: Curves.easeIn);
     themeNotifier.addListener(_rebuild);
     _init();
   }
@@ -54,6 +56,7 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
   void dispose() {
     _pulseCtrl.dispose();
     _pinCtrl.dispose();
+    _ciCtrl.dispose();
     themeNotifier.removeListener(_rebuild);
     super.dispose();
   }
@@ -65,17 +68,21 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
     try {
       final disp  = await _localAuth.canCheckBiometrics;
       final tipos = await _localAuth.getAvailableBiometrics();
-      final ci    = widget.storageService.obtenerCIBio();
+      final ciBio      = widget.storageService.obtenerCIBio();
+      final ciGuardado = widget.storageService.obtenerCiGuardado();
+      final ciValido   = (ciBio != null && ciBio.isNotEmpty) ||
+                         (ciGuardado != null && ciGuardado.isNotEmpty);
       setState(() {
-        _bioDisponible  = disp && tipos.isNotEmpty;
-        _bioConfigurada = ci != null && ci.isNotEmpty;
+        _bioDisponible       = disp && tipos.isNotEmpty;
+        _bioConfigurada      = disp && tipos.isNotEmpty; // siempre si tiene huella
+        _tieneSesionGuardada = ciValido;
       });
     } catch (_) {
       setState(() { _bioDisponible = false; _bioConfigurada = false; });
     }
 
-    // Desbloquear automáticamente con huella si está configurada
-    if (_bioDisponible && _bioConfigurada) {
+    // Auto-autenticar solo si hay sesión previa guardada
+    if (_bioDisponible && _tieneSesionGuardada) {
       await Future.delayed(const Duration(milliseconds: 400));
       if (mounted) _autenticarConHuella();
     }
@@ -94,28 +101,49 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
       if (!ok || !mounted) { setState(() => _cargando = false); return; }
 
       final pinGuardado = widget.storageService.obtenerPINBio();
-      final ciGuardado  = widget.storageService.obtenerCIBio();
-      if (pinGuardado == null || ciGuardado == null) {
-        _snack('No hay sesión guardada. Usa CI y PIN.');
+      // Fallback: si no hay bio_ci usar usuario_ci (primera vez después del registro)
+      final ciGuardado  = widget.storageService.obtenerCIBio()
+                       ?? widget.storageService.obtenerCiGuardado();
+
+      if (ciGuardado == null) {
+        _snack('No hay sesión guardada. Usa PIN.');
         setState(() => _cargando = false);
         return;
       }
 
-      final res = await widget.supabaseService.login(
-          ci: ciGuardado, pin: pinGuardado);
+      // Si no hay PIN bio guardado, pedir PIN manualmente
+      if (pinGuardado == null) {
+        setState(() { _cargando = false; _mostrarPin = true; });
+        _snack('Primera vez con huella — ingresa tu PIN una vez para habilitarla.');
+        return;
+      }
+
+      final tipo = widget.storageService.obtenerTipoSesion();
+      Map<String, dynamic> res;
+      if (tipo == 'conductor') {
+        res = await widget.supabaseService.loginConductor(
+            ci: ciGuardado, pin: pinGuardado);
+        if (res['exito'] == true && res['conductor'] != null) {
+          await widget.storageService.guardarObjeto('conductor_data', res['conductor']);
+        }
+      } else {
+        res = await widget.supabaseService.login(ci: ciGuardado, pin: pinGuardado);
+        if (res['exito'] == true) {
+          await widget.storageService.guardarUsuario(res['usuario']);
+        }
+      }
       if (!mounted) return;
 
       if (res['exito'] == true) {
-        await widget.storageService.guardarUsuario(res['usuario']);
         await widget.storageService.desbloquearApp();
         _navegar();
       } else {
-        _snack('Sesión expirada. Usa CI y PIN.');
+        _snack('Sesión expirada. Usa PIN.');
         widget.storageService.limpiarBio();
         setState(() { _bioConfigurada = false; _cargando = false; });
       }
     } catch (e) {
-      _snack('Error: $e');
+      _snack(_mensajeError(e));
       setState(() => _cargando = false);
     }
   }
@@ -124,28 +152,45 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
   Future<void> _loginConPin() async {
     final pin = _pinCtrl.text.trim();
     if (pin.length != 4) { _snack('PIN debe tener 4 dígitos'); return; }
-    final ci = widget.storageService.obtenerCiGuardado();
-    if (ci == null) { _snack('Sin sesión guardada'); return; }
+
+    final ci = _ciCtrl.text.trim().isNotEmpty
+        ? _ciCtrl.text.trim()
+        : (widget.storageService.obtenerCIBio()
+           ?? widget.storageService.obtenerCiGuardado());
+
+    if (ci == null || ci.isEmpty) {
+      _snack('Ingresa tu CI para continuar');
+      setState(() => _mostrarCi = true);
+      return;
+    }
 
     setState(() => _cargando = true);
     try {
-      final res = await widget.supabaseService.login(ci: ci, pin: pin);
+      final tipo = widget.storageService.obtenerTipoSesion();
+      Map<String, dynamic> res;
+      if (tipo == 'conductor') {
+        res = await widget.supabaseService.loginConductor(ci: ci, pin: pin);
+        if (res['exito'] == true && res['conductor'] != null) {
+          await widget.storageService.guardarObjeto('conductor_data', res['conductor']);
+        }
+      } else {
+        res = await widget.supabaseService.login(ci: ci, pin: pin);
+        if (res['exito'] == true) {
+          await widget.storageService.guardarUsuario(res['usuario']);
+        }
+      }
       if (!mounted) return;
       if (res['exito'] == true) {
-        await widget.storageService.guardarUsuario(res['usuario']);
         await widget.storageService.desbloquearApp();
-
-        // Si aún no tenía bio guardado, guardar PIN ahora
-        if (!_bioConfigurada) {
-          await widget.storageService.guardarCIBio(ci);
-          await widget.storageService.guardarPINBio(pin);
-        }
+        // Siempre actualizar bio para que la huella funcione la próxima vez
+        await widget.storageService.guardarCIBio(ci);
+        await widget.storageService.guardarPINBio(pin);
         _navegar();
       } else {
         _snack(res['mensaje'] ?? 'PIN incorrecto');
       }
     } catch (e) {
-      _snack('Error de conexión: $e');
+      _snack(_mensajeError(e));
     } finally {
       if (mounted) setState(() => _cargando = false);
     }
@@ -153,11 +198,9 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
 
   void _navegar() {
     final tipo = widget.storageService.obtenerTipoSesion();
-    if (tipo == 'conductor') {
-      Navigator.of(context).pushReplacementNamed('/panel-conductor');
-    } else {
-      Navigator.of(context).pushReplacementNamed('/home');
-    }
+    final ruta = tipo == 'conductor' ? '/panel-conductor' : '/home';
+    // Limpiar todo el stack — el botón atrás del cel no debe volver a bienvenida
+    Navigator.of(context).pushNamedAndRemoveUntil(ruta, (route) => false);
   }
 
   Future<void> _cerrarSesionYCambiar() async {
@@ -198,7 +241,7 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
               onTap: tipoActual == 'usuario' ? null : () async {
                 Navigator.pop(context);
                 await widget.storageService.guardarTipoSesion('usuario');
-                if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+                if (mounted) Navigator.of(context).pushReplacementNamed('/bienvenida');
               },
             ),
             const SizedBox(height: 12),
@@ -222,8 +265,9 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
               onTap: () async {
                 Navigator.pop(context);
                 await widget.storageService.limpiarSesion();
-                await widget.storageService.limpiarBio();
-                if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+                // NO limpiar bio — la huella persiste para el próximo login
+                if (mounted) Navigator.of(context).pushNamedAndRemoveUntil(
+                    '/onboarding', (route) => false);
               },
               child: Text('Cerrar sesión completamente',
                   style: TextStyle(fontFamily: 'monospace', fontSize: 10,
@@ -236,12 +280,37 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
     );
   }
 
+  String _mensajeError(dynamic e) {
+    final s = e.toString();
+    if (e is SocketException || s.contains('SocketException') ||
+        s.contains('Failed host lookup') || s.contains('No address associated')) {
+      return 'Sin conexión a internet. Verifica tu red e intenta de nuevo.';
+    }
+    if (s.contains('ClientException')) {
+      return 'Error de red. Revisa tu conexión.';
+    }
+    if (s.contains('timeout') || s.contains('TimeoutException')) {
+      return 'La conexión tardó demasiado. Intenta de nuevo.';
+    }
+    return 'Error inesperado. Intenta de nuevo.';
+  }
+
   void _snack(String m) {
     if (!mounted) return;
+    final sinInternet = m.contains('internet') || m.contains('conexión') || m.contains('red');
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(m, style: const TextStyle(fontFamily: 'monospace')),
-        backgroundColor: NothingTheme.error,
-        duration: const Duration(seconds: 3)));
+      content: Row(children: [
+        Icon(sinInternet ? Icons.wifi_off : Icons.error_outline,
+            color: Colors.white, size: 18),
+        const SizedBox(width: 10),
+        Expanded(child: Text(m,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 11))),
+      ]),
+      backgroundColor: NothingTheme.error,
+      behavior: SnackBarBehavior.floating,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      margin: const EdgeInsets.all(16),
+      duration: const Duration(seconds: 4)));
   }
 
   @override
@@ -402,7 +471,7 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
           const SizedBox(height: 16),
           IconButton(
             icon: Icon(Icons.arrow_back, color: prim, size: 20),
-            onPressed: () => setState(() { _mostrarPin = false; _pinCtrl.clear(); }),
+            onPressed: () => setState(() { _mostrarPin = false; _pinCtrl.clear(); _ciCtrl.clear(); _mostrarCi = false; }),
             padding: EdgeInsets.zero,
           ),
           const Spacer(flex: 1),
@@ -428,37 +497,81 @@ class _BienvenidaScreenState extends State<BienvenidaScreen>
 
           const Spacer(flex: 1),
 
-          Container(
-            decoration: BoxDecoration(
-              color: surf,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: div, width: 0.5),
-            ),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: TextField(
-              controller: _pinCtrl,
-              obscureText: _ocultarPin,
-              keyboardType: TextInputType.number,
-              maxLength: 4,
-              autofocus: true,
-              style: TextStyle(fontFamily: 'monospace',
-                  fontSize: 24, letterSpacing: 12, color: prim),
-              decoration: InputDecoration(
-                counterText: '',
-                hintText: '• • • •',
-                hintStyle: TextStyle(fontFamily: 'monospace',
-                    fontSize: 20, letterSpacing: 8, color: sec.withOpacity(0.4)),
-                border: InputBorder.none,
-                suffixIcon: IconButton(
-                  icon: Icon(_ocultarPin
-                      ? Icons.visibility_off : Icons.visibility,
-                      size: 18, color: sec),
-                  onPressed: () => setState(() => _ocultarPin = !_ocultarPin),
+          // Campo CI — siempre visible, pre-llenado si hay sesión guardada
+          Builder(builder: (_) {
+            final ciGuardado = widget.storageService.obtenerCIBio()
+                ?? widget.storageService.obtenerCiGuardado();
+            if (ciGuardado != null && _ciCtrl.text.isEmpty) {
+              // Pre-llenar sin llamar setState
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (_ciCtrl.text.isEmpty) _ciCtrl.text = ciGuardado;
+              });
+            }
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('CARNET DE IDENTIDAD', style: TextStyle(fontFamily: 'monospace',
+                  fontSize: 9, letterSpacing: 2.5,
+                  fontWeight: FontWeight.w700, color: sec)),
+              const SizedBox(height: 8),
+              Container(
+                decoration: BoxDecoration(color: surf,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: div, width: 0.5)),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                child: TextField(
+                  controller: _ciCtrl,
+                  keyboardType: TextInputType.number,
+                  style: TextStyle(fontFamily: 'monospace', fontSize: 16, color: prim),
+                  decoration: InputDecoration(
+                    counterText: '',
+                    hintText: 'Ej: 12345678',
+                    hintStyle: TextStyle(fontFamily: 'monospace',
+                        fontSize: 13, color: sec.withOpacity(0.4)),
+                    border: InputBorder.none,
+                  ),
                 ),
               ),
-              onSubmitted: (_) => _loginConPin(),
+            ]);
+          }),
+          const SizedBox(height: 20),
+
+          // Campo PIN
+          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('PIN', style: TextStyle(fontFamily: 'monospace',
+                fontSize: 9, letterSpacing: 2.5,
+                fontWeight: FontWeight.w700, color: sec)),
+            const SizedBox(height: 8),
+            Container(
+              decoration: BoxDecoration(
+                color: surf,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: div, width: 0.5),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+              child: TextField(
+                controller: _pinCtrl,
+                obscureText: _ocultarPin,
+                keyboardType: TextInputType.number,
+                maxLength: 4,
+                autofocus: true,
+                style: TextStyle(fontFamily: 'monospace',
+                    fontSize: 24, letterSpacing: 12, color: prim),
+                decoration: InputDecoration(
+                  counterText: '',
+                  hintText: '• • • •',
+                  hintStyle: TextStyle(fontFamily: 'monospace',
+                      fontSize: 20, letterSpacing: 8, color: sec.withOpacity(0.4)),
+                  border: InputBorder.none,
+                  suffixIcon: IconButton(
+                    icon: Icon(_ocultarPin
+                        ? Icons.visibility_off : Icons.visibility,
+                        size: 18, color: sec),
+                    onPressed: () => setState(() => _ocultarPin = !_ocultarPin),
+                  ),
+                ),
+                onSubmitted: (_) => _loginConPin(),
+              ),
             ),
-          ),
+          ]),
 
           const SizedBox(height: 24),
 

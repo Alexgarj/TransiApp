@@ -285,7 +285,7 @@ class _PerfilScreenState extends State<PerfilScreen>
     );
     if (ok == true) {
       await _supabaseService.logout();
-      if (mounted) Navigator.of(context).pushReplacementNamed('/login');
+      if (mounted) Navigator.of(context).pushNamedAndRemoveUntil('/bienvenida', (route) => false);
     }
   }
 

@@ -1,11 +1,13 @@
 import 'dart:io';
 import 'dart:convert';
+import 'package:http/http.dart' as http;
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import '../theme/nothing_theme.dart';
 import '../services/supabase_service.dart';
 import '../services/storage_service.dart';
+import '../services/didit_service.dart';
 import '../models/usuario_model.dart';
 import 'registro_completar_screen.dart';
 
@@ -47,6 +49,7 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
     _tabCtrl = TabController(length: 2, vsync: this);
     _store   = StorageService();
     _svc     = SupabaseService(_store);
+    _store.init();
     themeNotifier.addListener(_rebuild);
     _tabCtrl.addListener(() {
       if (!_tabCtrl.indexIsChanging) {
@@ -146,11 +149,22 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
         if (resultado['universidad']?.isNotEmpty == true) {
           _univCtrl.text = resultado['universidad']!;
         }
+        if (resultado['carrera']?.isNotEmpty == true &&
+            _univCtrl.text.isEmpty) {
+          // Si no hay universidad pero sí carrera, mostrar en universidad
+          _univCtrl.text = resultado['carrera']!;
+        }
         if (resultado['codigo']?.isNotEmpty == true) {
           _codCtrl.text = resultado['codigo']!;
         }
       });
       _snack('✓ Datos extraídos correctamente');
+
+      // Si es tab de CI general, preguntar si estudia en universidad
+      if (tipo == 'ci_anverso' && _tabCtrl.index == 0) {
+        await Future.delayed(const Duration(milliseconds: 400));
+        if (mounted) _preguntarSiEstudia();
+      }
     } catch (e) {
       setState(() {
         _carnetValidado    = false;
@@ -165,27 +179,223 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
   // ──────────────────────────────────────────────────────
   //  OCR + validación de autenticidad del carnet
   // ──────────────────────────────────────────────────────
+  // ─────────────────────────────────────────────
+  //  OCR + DIDIT API (principal) → Claude API (fallback) → MLKit (último)
+  // ─────────────────────────────────────────────
   Future<Map<String, dynamic>?> _extraerYValidar(File archivo, String tipo) async {
+    final esUniv = tipo.startsWith('univ');
+    final esAnverso = tipo.endsWith('anverso');
+
+    if (esUniv) {
+      // ── Carnet universitario: Didit → Claude API → MLKit ──
+      if (esAnverso) {
+        try {
+          final r = await DiditService.verificarCarnetUniversitario(foto: archivo);
+          if (!r.usarFallback && r.valido) {
+            return {
+              'valido': true,
+              'ci':          '',
+              'nombre':      r.nombre,
+              'apellido':    r.apellido,
+              'fecha':       '',
+              'universidad': r.universidad,
+              'carrera':     '',
+              'codigo':      r.codigo,
+            };
+          }
+        } catch (_) {}
+      }
+      // Fallback Claude API
+      try {
+        final r = await _analizarConClaude(archivo, tipo);
+        if (r != null) return r;
+      } catch (_) {}
+      // Último recurso: MLKit
+      return await _extraerConMLKit(archivo, tipo);
+    } else {
+      // ── CI boliviano: Didit → Claude API → MLKit ──
+      if (esAnverso) {
+        try {
+          // Pasar reverso si ya fue capturado para mejor extracción
+          final r = await DiditService.verificarCI(
+              anverso: archivo, reverso: _carnetReverso);
+
+          // Error con mensaje específico (foto digital, fotocopia, etc.)
+          if (r.error != null && !r.valido) {
+            return {'valido': false, 'razon': r.error};
+          }
+
+          if (r.valido && (r.ci.isNotEmpty || r.nombre.isNotEmpty)) {
+            return {
+              'valido':   true,
+              'ci':       r.ci,
+              'nombre':   r.nombre,
+              'apellido': r.apellido,
+              'fecha':    r.fechaFormateada,
+              'universidad': '',
+              'carrera':  '',
+              'codigo':   '',
+            };
+          }
+
+          // Declined con warnings — dar mensaje específico
+          if (!r.valido && r.warnings.isNotEmpty) {
+            final msg = r.warnings.first.mensajeUsuario;
+            return {'valido': false, 'razon': msg};
+          }
+        } catch (_) {}
+      }
+      // Fallback Claude API
+      try {
+        final r = await _analizarConClaude(archivo, tipo);
+        if (r != null) return r;
+      } catch (_) {}
+      // Último recurso: MLKit
+      return await _extraerConMLKit(archivo, tipo);
+    }
+  }
+
+  Future<Map<String, dynamic>?> _analizarConClaude(File archivo, String tipo) async {
+    final bytes   = await archivo.readAsBytes();
+    final b64     = base64Encode(bytes);
+    final esUniv  = tipo.startsWith('univ');
+    final esAnv   = tipo.endsWith('anverso');
+
+    final prompt = esUniv ? _promptUniversitario(esAnv) : _promptCI(esAnv);
+
+    final response = await http.post(
+      Uri.parse('https://api.anthropic.com/v1/messages'),
+      headers: {'Content-Type': 'application/json'},
+      body: jsonEncode({
+        'model': 'claude-sonnet-4-20250514',
+        'max_tokens': 600,
+        'messages': [{
+          'role': 'user',
+          'content': [
+            {'type': 'image', 'source': {
+              'type': 'base64', 'media_type': 'image/jpeg', 'data': b64}},
+            {'type': 'text', 'text': prompt},
+          ],
+        }],
+      }),
+    ).timeout(const Duration(seconds: 25));
+
+    if (response.statusCode != 200) return null;
+
+    final data = jsonDecode(response.body);
+    final text = (data['content'] as List?)
+        ?.whereType<Map>()
+        .firstWhere((b) => b['type'] == 'text', orElse: () => {})['text']
+        ?.toString() ?? '';
+    if (text.isEmpty) return null;
+
+    final jsonStr = text
+        .replaceAll(RegExp(r'```json|```'), '').trim();
+    try {
+      final parsed = jsonDecode(jsonStr) as Map<String, dynamic>;
+      if (parsed['valido'] == false || parsed['valido'] == 'false') {
+        return {'valido': false, 'razon': parsed['razon']?.toString() ??
+            'Documento no válido o imagen poco clara.'};
+      }
+      return {
+        'valido':      'true',
+        'ci':          parsed['ci']?.toString() ?? '',
+        'nombre':      parsed['nombre']?.toString() ?? '',
+        'apellido':    parsed['apellido']?.toString() ?? '',
+        'fecha':       parsed['fecha']?.toString() ?? '',
+        'universidad': parsed['universidad']?.toString() ?? '',
+        'carrera':     parsed['carrera']?.toString() ?? '',
+        'codigo':      parsed['codigo']?.toString() ?? '',
+      };
+    } catch (_) { return null; }
+  }
+
+  String _promptCI(bool esAnverso) => esAnverso ? '''
+Analiza esta imagen. Es el ANVERSO de una Cédula de Identidad boliviana.
+
+El anverso boliviano tiene:
+- Escudo/bandera boliviana o texto "ESTADO PLURINACIONAL DE BOLIVIA"
+- "SERVICIO GENERAL DE IDENTIFICACIÓN PERSONAL"
+- Campo separado "NOMBRES" (solo nombres de pila, ej: "AMET LEVIT")
+- Campo separado "APELLIDOS" (apellidos, ej: "ZAMBRANA CHAMBI")  
+- N° de cédula (7-8 dígitos)
+- FECHA DE NACIMIENTO (DD/MM/YYYY)
+
+IMPORTANTE:
+- NOMBRES y APELLIDOS son campos SEPARADOS en el carnet. No los mezcles.
+- El número de CI aparece después de "N°" o "Nº" o "CÉDULA DE IDENTIDAD"
+- Si ves líneas MRZ (I<BOL...), es el reverso → valido:false
+- Si la imagen no es un CI boliviano → valido:false
+
+Responde SOLO con JSON (sin markdown, sin texto extra):
+{"valido":true,"ci":"12586098","nombre":"AMET LEVIT","apellido":"ZAMBRANA CHAMBI","fecha":"22/03/2002"}
+
+Si no es anverso de CI boliviana: {"valido":false,"razon":"motivo breve"}
+''' : '''
+Analiza el REVERSO de una Cédula de Identidad boliviana.
+El reverso tiene líneas MRZ (I<BOL...) y datos de domicilio.
+Responde SOLO con JSON: {"valido":true,"ci":"","nombre":"","apellido":"","fecha":""}
+''';
+
+  String _promptUniversitario(bool esAnverso) => esAnverso ? '''
+Analiza esta imagen. Es el ANVERSO de un carnet universitario boliviano.
+
+El anverso tiene:
+- Nombre de la universidad (ej: UPDS, UMSS, UCB, UNIFRANZ)
+- "CARNÉ UNIVERSITARIO" o similar
+- NOMBRE del estudiante
+- CARRERA
+- N° REGISTRO o código estudiantil (número de 6-8 dígitos)
+- Foto del estudiante
+
+El REVERSO (que NO debes procesar aquí) tiene:
+- "MiembroUPDS" o "Tarjeta de Beneficios"
+- Información de validez (ej: "Validez: febrero 2026 a enero 2027")
+- Logos de seguros, Rapipago, etc.
+
+Si ves "MiembroUPDS", "Tarjeta de Beneficios", "Validez:", logos de seguros o NO hay foto de persona, responde con valido:false.
+
+Responde SOLO con JSON sin markdown:
+{"valido":true,"universidad":"UPDS","carrera":"Ingeniería de Sistemas","nombre":"AMET LEVIT","apellido":"ZAMBRANA CHAMBI","codigo":"12586098","fecha":""}
+
+Si no es el anverso de un carnet universitario válido: {"valido":false,"razon":"motivo"}
+''' : '''
+Analiza esta imagen. Es el REVERSO de un carnet universitario boliviano.
+
+El reverso típicamente tiene:
+- "MiembroUPDS" o "Tarjeta de Beneficios"  
+- Fechas de validez
+- Información de servicios estudiantiles
+
+Este lado NO contiene nombre ni carrera del estudiante.
+Responde SOLO con JSON sin markdown:
+{"valido":false,"razon":"Este es el reverso del carnet universitario, no contiene datos del estudiante."}
+''';
+
+  Future<Map<String, dynamic>?> _extraerConMLKit(File archivo, String tipo) async {
+    // MLKit no funciona en Flutter Web ni en desktop
+    try {
+      if (!Platform.isAndroid && !Platform.isIOS) {
+        return {'valido': false, 'razon': 'Análisis no disponible en esta plataforma. Usa la app móvil.'};
+      }
+    } catch (_) {
+      return {'valido': false, 'razon': 'Análisis no disponible en esta plataforma.'};
+    }
     final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
     try {
       final inputImage = InputImage.fromFile(archivo);
       final recognized = await recognizer.processImage(inputImage);
       final texto = recognized.text;
 
-      if (texto.trim().length < 20) {
-        // Muy poco texto — no es un documento
-        return null;
-      }
+      if (texto.trim().length < 20) return null;
 
       final esEstudiante = tipo.startsWith('univ');
-
       if (esEstudiante) {
         return _validarYParsearUniversitario(texto);
       } else {
         return _validarYParsearCI(texto);
       }
     } catch (e) {
-      print('OCR error: $e');
       return null;
     } finally {
       await recognizer.close();
@@ -339,19 +549,42 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
     String ci = '', nombre = '', apellido = '', fecha = '',
            universidad = '', codigo = '';
 
-    // CI
-    final mCI = RegExp(r'C\.?I\.?\s*:?\s*(\d{7,8})').firstMatch(texto);
-    if (mCI != null) ci = mCI.group(1)!;
+    // Palabras que aparecen en el REVERSO — ignorarlas
+    const reversoKeywords = [
+      'MIEMBRO', 'TARJETA', 'BENEFICIOS', 'BENEFICIO',
+      'VALIDEZ', 'VALIDO', 'HASTA', 'VIGENCIA', 'VENCE',
+      'RAPIPAGO', 'FARMACIA', 'DESCUENTO', 'SERVICIO',
+      'PLATAFORMA', 'ENTREGA', 'GRATUITO', 'GRATIS',
+      'TELEFONO', 'LLAMA', 'LUNES', 'MARTES', 'HORARIO',
+      'ESTUDIANTE SIN LIMITE', 'SIN LIMITE', 'ESTUDIANTILES',
+      'DE LA UNIVERSIDAD', 'PRIVADA',
+    ];
+
+    // Filtrar líneas del reverso
+    final lineasAnverso = lineas.where((l) {
+      final up = l.toUpperCase();
+      return !reversoKeywords.any((k) => up.contains(k));
+    }).toList();
+
+    // CI — buscar número de 7-8 dígitos precedido de "N°", "N°:", "Nº REGISTRO"
+    final mCIReg = RegExp(r'N[°º]\s*(?:REGISTRO\s*:?\s*)?([\d]{5,8})').firstMatch(texto);
+    if (mCIReg != null) ci = mCIReg.group(1)!;
+
     if (ci.isEmpty) {
-      final m = RegExp(r'\b(\d{7,8})\b').firstMatch(texto);
+      final mCI = RegExp(r'C\.?I\.?\s*:?\s*(\d{7,8})').firstMatch(texto);
+      if (mCI != null) ci = mCI.group(1)!;
+    }
+    if (ci.isEmpty) {
+      // Primer número de 7-8 dígitos en el anverso
+      final m = RegExp(r'\b(\d{7,8})\b').firstMatch(lineasAnverso.join(' '));
       if (m != null) ci = m.group(1)!;
     }
 
-    // Código estudiantil
-    final mCod = RegExp(r'C[oó]d[^\d]*(\w{4,15})').firstMatch(texto);
+    // Código estudiantil — "N° REGISTRO", "REG:", "COD:"
+    final mCod = RegExp(r'(?:REG|C[oó]d)[^\d]*([\w]{4,15})').firstMatch(texto);
     if (mCod != null) codigo = mCod.group(1)!;
 
-    // Fecha
+    // Fecha de nacimiento
     final mF = RegExp(r'\b(\d{2})[/\-](\d{2})[/\-](\d{4})\b').firstMatch(texto);
     if (mF != null) fecha = '${mF.group(1)}/${mF.group(2)}/${mF.group(3)}';
 
@@ -360,7 +593,7 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
       'UPDS', 'UMSS', 'UMSA', 'UCB', 'UNIFRANZ', 'UAGRM', 'UAB',
       'UDABOL', 'UATF', 'UNIVERSIDAD', 'U.M', 'U.P', 'U.C',
     ];
-    for (final l in lineas) {
+    for (final l in lineasAnverso) {
       final upper = l.toUpperCase();
       if (univIndicadores.any((u) => upper.contains(u))) {
         universidad = _titulizar(l);
@@ -368,13 +601,37 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
       }
     }
 
-    // Nombre/apellido
-    final candidatos = lineas.where((l) {
-      if (l.length < 4 || RegExp(r'\d').hasMatch(l)) return false;
-      return RegExp(r'^[A-ZÁÉÍÓÚÑ\s]+$').hasMatch(l.toUpperCase());
+    // Nombre/apellido — líneas del ANVERSO con solo letras y espacios
+    // Ignorar líneas de institución o cargo
+    final ignorarNombre = [
+      'CARNET', 'UNIVERSITARIO', 'INGENIER', 'CARRERA', 'SISTEMA',
+      'ADMINISTRACION', 'DERECHO', 'MEDICINA', 'CONTADUR',
+      ...univIndicadores,
+    ];
+    final candidatos = lineasAnverso.where((l) {
+      if (l.length < 3 || l.length > 40) return false;
+      if (RegExp(r'\d').hasMatch(l)) return false;
+      final up = l.toUpperCase();
+      if (ignorarNombre.any((k) => up.contains(k))) return false;
+      return RegExp(r'^[A-ZÁÉÍÓÚÑ\s]+$').hasMatch(up);
     }).toList();
-    if (candidatos.isNotEmpty) nombre   = _titulizar(candidatos[0]);
-    if (candidatos.length > 1) apellido = _titulizar(candidatos[1]);
+
+    // El primer candidato que tenga espacio es nombre+apellido completo
+    for (final c in candidatos) {
+      final partes = c.trim().split(RegExp(r'\s+'));
+      if (partes.length >= 2) {
+        // Asumir formato APELLIDO(S) NOMBRE(S) o NOMBRE APELLIDO
+        // En Bolivia los carnets ponen: APELLIDO NOMBRE
+        nombre   = _titulizar(partes.last);
+        apellido = _titulizar(partes.sublist(0, partes.length - 1).join(' '));
+        break;
+      }
+    }
+    // Si solo hay candidatos sin espacio
+    if (nombre.isEmpty && candidatos.isNotEmpty) {
+      nombre = _titulizar(candidatos.first);
+      if (candidatos.length > 1) apellido = _titulizar(candidatos[1]);
+    }
 
     return {
       'ci': ci, 'nombre': nombre, 'apellido': apellido,
@@ -438,6 +695,45 @@ class _RegistroEscanearScreenState extends State<RegistroEscanearScreen>
     );
     if (fuente == null || !mounted) return;
     await _tomarFoto(tipo: tipo, fuente: fuente);
+  }
+
+  // ──────────────────────────────────────────────────────
+  //  Preguntar si estudia en universidad (desde tab CI)
+  // ──────────────────────────────────────────────────────
+  Future<void> _preguntarSiEstudia() async {
+    final respuesta = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: NothingTheme.surface,
+        title: const Text('¿ESTUDIAS EN LA UNIVERSIDAD?',
+            style: TextStyle(fontFamily: 'monospace', fontSize: 13,
+                fontWeight: FontWeight.w700, letterSpacing: 1.5)),
+        content: const Text(
+          'Si eres estudiante universitario puedes registrarte con tarifa especial.',
+          style: TextStyle(fontFamily: 'monospace', fontSize: 12),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('NO, SOY GENERAL',
+                style: TextStyle(fontFamily: 'monospace', fontSize: 11)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text('SÍ, SOY ESTUDIANTE',
+                style: TextStyle(fontFamily: 'monospace', fontSize: 11,
+                    color: NothingTheme.accentGreen)),
+          ),
+        ],
+      ),
+    );
+
+    if (respuesta == true && mounted) {
+      // Cambiar al tab universitario con los datos ya llenados
+      _tabCtrl.animateTo(1);
+      _snack('Sube también tu carnet universitario para confirmar');
+    }
   }
 
   // ──────────────────────────────────────────────────────

@@ -43,8 +43,13 @@ void main() async {
     statusBarIconBrightness: Brightness.light,
   ));
 
+  await StorageService.initStatic();
   final storageService = StorageService();
-  await storageService.init();
+
+  // Restaurar tema guardado
+  final isDark = storageService.obtenerTema();
+  if (!isDark && themeNotifier.isDark) themeNotifier.toggle();
+  if (isDark && !themeNotifier.isDark) themeNotifier.toggle();
 
   runApp(MyApp(storageService: storageService));
 }

@@ -1,10 +1,22 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class ThemeNotifier extends ChangeNotifier {
   ThemeMode _mode = ThemeMode.dark;
   ThemeMode get mode => _mode;
   bool get isDark => _mode == ThemeMode.dark;
-  void toggle() { _mode = isDark ? ThemeMode.light : ThemeMode.dark; notifyListeners(); }
+  void toggle() {
+    _mode = isDark ? ThemeMode.light : ThemeMode.dark;
+    notifyListeners();
+    // Persistir en SharedPreferences
+    _persistirTema(isDark);
+  }
+  Future<void> _persistirTema(bool dark) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_tema_oscuro', dark);
+    } catch (_) {}
+  }
 }
 
 final themeNotifier = ThemeNotifier();

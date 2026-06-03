@@ -3,19 +3,33 @@ import 'dart:convert';
 import '../models/usuario_model.dart';
 
 class StorageService {
-  static const String _tokenKey    = 'auth_token';
-  static const String _usuarioKey  = 'usuario_data';
-  static const String _ciKey       = 'usuario_ci';
-  static const String _kCIBio      = 'bio_ci';
-  static const String _kPINBio     = 'bio_pin';
-  static const String _kPrimerLanz = 'primer_lanzamiento';
-  static const String _kBloqueado  = 'app_bloqueada';
-  static const String _kTipoSesion = 'tipo_sesion'; // 'usuario' | 'conductor'
+  static const String _tokenKey            = 'auth_token';
+  static const String _usuarioKey          = 'usuario_data';
+  static const String _ciKey               = 'usuario_ci';
+  static const String _kCIBio              = 'bio_ci';
+  static const String _kPINBio             = 'bio_pin';
+  static const String _kPrimerLanz         = 'primer_lanzamiento';
+  static const String _kBloqueado          = 'app_bloqueada';
+  static const String _kTipoSesion         = 'tipo_sesion';
+  static const String _kCuentasRegistradas = 'cuentas_registradas';
 
-  late SharedPreferences _prefs;
+  // Singleton estático — se inicializa UNA sola vez en main()
+  // y nunca más puede ser null
+  static SharedPreferences? _staticPrefs;
+  SharedPreferences get _prefs {
+    assert(_staticPrefs != null,
+        'StorageService.init() debe llamarse antes de usar StorageService');
+    return _staticPrefs!;
+  }
 
+  /// Llama esto UNA vez en main() antes de runApp()
+  static Future<void> initStatic() async {
+    _staticPrefs = await SharedPreferences.getInstance();
+  }
+
+  /// Compatibilidad — no hace nada si ya está inicializado
   Future<void> init() async {
-    _prefs = await SharedPreferences.getInstance();
+    _staticPrefs ??= await SharedPreferences.getInstance();
   }
 
   // ── Token ──
@@ -30,18 +44,16 @@ class StorageService {
 
   // ── Usuario ──
   Future<bool> guardarUsuario(UsuarioModel usuario) async {
-    final jsonString = jsonEncode(usuario.toJson());
-    await _prefs.setString(_usuarioKey, jsonString);
+    await _prefs.setString(_usuarioKey, jsonEncode(usuario.toJson()));
     await _prefs.setString(_ciKey, usuario.ci);
     return true;
   }
 
   UsuarioModel? obtenerUsuario() {
-    final jsonString = _prefs.getString(_usuarioKey);
-    if (jsonString == null) return null;
-    try {
-      return UsuarioModel.fromJson(jsonDecode(jsonString) as Map<String, dynamic>);
-    } catch (_) { return null; }
+    final s = _prefs.getString(_usuarioKey);
+    if (s == null) return null;
+    try { return UsuarioModel.fromJson(jsonDecode(s) as Map<String, dynamic>); }
+    catch (_) { return null; }
   }
 
   String? obtenerCiGuardado() => _prefs.getString(_ciKey);
@@ -52,27 +64,42 @@ class StorageService {
     return true;
   }
 
+  // ── Sesión ──
   Future<void> limpiarSesion() async {
     await eliminarToken();
     await eliminarUsuario();
     await _prefs.remove(_kTipoSesion);
   }
 
-  // ── Genérico ──
+  Future<void> guardarTipoSesion(String tipo) async =>
+      _prefs.setString(_kTipoSesion, tipo);
+  String? obtenerTipoSesion() => _prefs.getString(_kTipoSesion);
+
+  // ── Genérico clave-valor ──
   Future<bool> guardar(String key, String value) async =>
       _prefs.setString(key, value);
   String? obtener(String key) => _prefs.getString(key);
+  Future<bool> eliminar(String key) async => _prefs.remove(key);
 
+  // ── Objetos JSON ──
   Future<bool> guardarObjeto(String key, Map<String, dynamic> obj) async =>
       _prefs.setString(key, jsonEncode(obj));
 
   Map<String, dynamic>? obtenerObjeto(String key) {
     final s = _prefs.getString(key);
     if (s == null) return null;
-    try { return jsonDecode(s) as Map<String, dynamic>; } catch (_) { return null; }
+    try { return jsonDecode(s) as Map<String, dynamic>; }
+    catch (_) { return null; }
   }
 
-  Future<bool> eliminar(String key) async => _prefs.remove(key);
+  // ── Preferencias UI ──
+  Future<void> guardarTema(bool isDark) async =>
+      _prefs.setBool('pref_tema_oscuro', isDark);
+  bool obtenerTema() => _prefs.getBool('pref_tema_oscuro') ?? true;
+
+  Future<void> guardarPreferencia(String key, String value) async =>
+      _prefs.setString('pref_$key', value);
+  String? obtenerPreferencia(String key) => _prefs.getString('pref_$key');
 
   // ── Biometría ──
   Future<void> guardarCIBio(String ci)   async => _prefs.setString(_kCIBio, ci);
@@ -84,24 +111,17 @@ class StorageService {
     await _prefs.remove(_kPINBio);
   }
 
-  // ── Primer lanzamiento (onboarding) ──
+  // ── Primer lanzamiento ──
   bool esPrimerLanzamiento() => _prefs.getBool(_kPrimerLanz) ?? true;
   Future<void> marcarLanzamiento() async =>
       _prefs.setBool(_kPrimerLanz, false);
 
-  // ── Bloqueo de app (requiere auth al volver) ──
+  // ── Bloqueo de app ──
   Future<void> bloquearApp()    async => _prefs.setBool(_kBloqueado, true);
   Future<void> desbloquearApp() async => _prefs.setBool(_kBloqueado, false);
   bool estaAppBloqueada() => _prefs.getBool(_kBloqueado) ?? false;
 
-  // ── Tipo de sesión activa ──
-  Future<void> guardarTipoSesion(String tipo) async =>
-      _prefs.setString(_kTipoSesion, tipo);
-  String? obtenerTipoSesion() => _prefs.getString(_kTipoSesion);
-
-  // ── Cuentas registradas en este dispositivo ──
-  static const String _kCuentasRegistradas = 'cuentas_registradas';
-
+  // ── Cuentas registradas ──
   Future<void> marcarCuentaRegistrada(String tipo) async {
     final lista = obtenerCuentasRegistradas();
     if (!lista.contains(tipo)) {

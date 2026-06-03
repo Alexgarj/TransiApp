@@ -40,6 +40,7 @@ class _ValidadorScreenState extends State<ValidadorScreen> {
   void _inicializarServicios() {
     _storageService = StorageService();
     _supabaseService = SupabaseService(_storageService);
+    _storageService.init();
   }
 
   Future<void> _verificarPermiso() async {

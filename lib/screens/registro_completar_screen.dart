@@ -53,7 +53,8 @@ class _RegistroCompletarScreenState extends State<RegistroCompletarScreen> {
     super.initState();
     _storageService = StorageService();
     _supabaseService = SupabaseService(_storageService);
-    _inicializarControladores();
+    _inicializarControladores();  // Inicializar sync primero
+    _storageService.init();       // init async en paralelo, no bloquea UI
   }
 
   void _inicializarControladores() {
